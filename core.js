@@ -14,10 +14,29 @@ export function clean(text) {
   return text
 }
 
+export const maxMinutes=48*60
+export function minuteWindow(input) {
+  const text=input.trim()
+  const n=Number(text)
+  if(!/^\d+$/.test(text) || n<1 || n>maxMinutes) throw Error('minutes')
+  // Share cache and delivery receipts with the equivalent preset.
+  return n===1440?'24':n===2880?'48':n+'m'
+}
+
+function rollingMinutes(value) {
+  if(value==='24' || value==='48') return Number(value)*60
+  if(/^[1-9]\d{0,3}m$/.test(value)) {
+    const n=Number(value.slice(0,-1))
+    if(n<=maxMinutes) return n
+  }
+  return 0
+}
+
 export function period(value, zone, now=DateTime.now()) {
   const end=now.setZone(zone)
   if (!end.isValid) throw Error('TIME_ZONE')
-  if (['24','48'].includes(value)) return [end.minus({hours:Number(value)}),end]
+  const minutes=rollingMinutes(value)
+  if(minutes) return [end.minus({minutes}),end]
   const day=DateTime.fromFormat(value.trim(),'dd.MM.yyyy',{zone})
   if (!day.isValid || day>end || day.year<2015) throw Error('date')
   return [day,DateTime.min(day.plus({days:1}),end)]
@@ -327,7 +346,7 @@ export async function deliver(target,entries,send,store=state) {
 
 export async function publishBatches({scope,rows,refs,ids=[],archive,generate=ask,publish,store=state}) {
   // Keep the remaining batch boundaries when the first messages leave a rolling window.
-  const rolling=ids.length && ['24','48'].includes(scope[1])
+  const rolling=ids.length && rollingMinutes(scope[1])>0
   const layout='layout:'+fingerprint([model,scope])
   const previous=new Set(rolling?JSON.parse(store.receipt(layout) || '[]'):[])
   const starts=new Set()

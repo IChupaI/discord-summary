@@ -1,13 +1,26 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {DateTime} from 'luxon'
-import {period,collect,accessible,batches,publishBatches,deliver,clean} from './core.js'
+import {period,minuteWindow,collect,accessible,batches,publishBatches,deliver,clean} from './core.js'
 const now=DateTime.fromISO('2026-04-04T12:00Z')
 test('24/48 hours',()=>{
   for(const n of [24,48]){
     const [a,b]=period(String(n),'Europe/Moscow',now)
     assert.equal(b.diff(a,'hours').hours,n)
   }
+})
+test('custom minutes keep exact elapsed time across midnight and the DST transition',()=>{
+  const end=DateTime.fromISO('2026-03-29T01:10:35.123Z')
+  for(const n of [1,24,48,90,180,1440,2880]) {
+    const [a,b]=period(minuteWindow(String(n)),'Europe/Berlin',end)
+    assert.equal(b.toMillis(),end.toMillis())
+    assert.equal(a.toMillis(),end.toMillis()-n*60000)
+  }
+  assert.equal(minuteWindow(' 0045 '),'45m')
+  assert.equal(minuteWindow('1440'),'24')
+  assert.equal(minuteWindow('2880'),'48')
+  for(const input of ['','0','-1','1.5','2e2','0x10','30 мин','2881','99999'])
+    assert.throws(()=>minuteWindow(input),/minutes/)
 })
 test('date and DST',()=>{
   const [a,b]=period('29.03.2026','Europe/Berlin',now)
@@ -140,8 +153,9 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   t.mock.method(Client.prototype,'login',async function(){ client=this })
   t.mock.method(globalThis,'fetch',async(url,opts)=>{
     requests++
-    if(requests===3) return throttled('tokens per day (TPD)',600)
+    if(requests===4) return throttled('tokens per day (TPD)',600)
     const input=JSON.parse(opts.body).messages[1].content
+    assert.doesNotMatch(input,/outside-window/)
     assert.match(input,/UserA/)
     assert.doesNotMatch(input,/youtu\.be/)
     return Response.json({choices:[{message:{content:points('поделился видео.')}}],usage:{total_tokens:500}})
@@ -200,12 +214,13 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
       reply:async body=>{answer=body;flags=body.flags}})
     return {answer,flags}
   }
-  async function press(customId,user=member,channelId='9') {
+  async function press(customId,user=member,channelId='9',fields) {
     const flags=[]
     let answer
     const respond=async body=>{answer=body}
     await click({customId,user,guild,member,isChatInputCommand:()=>false,channelId,values:['2'],inCachedGuild:()=>true,
-      isButton:()=>customId!=='select',isStringSelectMenu:()=>customId==='select',
+      isButton:()=>!fields && customId!=='select',isStringSelectMenu:()=>customId==='select',
+      isModalSubmit:()=>!!fields,fields:{getTextInputValue:key=>fields[key]},
       reply:respond,editReply:respond,update:respond,showModal:respond,
       deferReply:async function(body){this.deferred=true;flags.push(body.flags)}})
     if(flags.length) assert.deepEqual(flags,[MessageFlags.Ephemeral])
@@ -220,6 +235,15 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   assert.match(periodMenu.content,/<#2>.*<#9>/)
   const buttons=periodMenu.components[0].components
   assert.equal((await press(buttons[2].custom_id)).custom_id,'here:2')
+  assert.equal(buttons[3].label,'Последние N минут')
+  const modal=await press(buttons[3].custom_id)
+  assert.equal(modal.custom_id,'here:2:minutes')
+  assert.equal(modal.components[0].components[0].custom_id,'minutes')
+  const submit=(minutes,id)=>press(modal.custom_id,{id},'9',{minutes})
+  const invalid=await submit('0','12')
+  assert.equal(invalid.flags,MessageFlags.Ephemeral)
+  assert.match(invalid.content,/от 1 до 2880/)
+  assert.equal(requests,0)
   assert.match((await press('publish:2:24')).content,/устарело/)
   assert.match((await press('run:2:24')).content,/устарело/)
   assert.match((await press('date:2')).content,/устарело/)
@@ -262,13 +286,27 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   assert.match(sent.content,/из кеша/)
   assert.equal(requests,1)
   guild.members.fetch=async()=>member
+  assert.match((await submit('1440','13')).content,/Из кеша/)
+  assert.equal(requests,1)
+  const older={...entry,id:'1',content:'outside-window',createdTimestamp:Date.now()-25*60000}
+  channel.messages.fetch=async()=>new Map([['1',older],['3',entry]])
+  assert.match((await submit('24','12')).content,/Сводка опубликована/)
+  assert.equal(posts.length,2)
+  assert.match(posts[1].content,/24 мин\./)
+  assert.equal(requests,2)
+  assert.match((await submit('0024','14')).content,/Из кеша/)
+  assert.equal(posts.length,2)
+  assert.equal(requests,2)
+  channel.messages.fetch=async()=>new Map([['1',older]])
+  assert.match(await submit('1','15'),/сообщений участников нет/)
+  assert.equal(requests,2)
   channel.messages.fetch=async()=>new Map(['3','4','5','6','7','8'].map(id=>[id,{...entry,id,content:' Тест'.repeat(500)}]))
   const partial=await press(buttons[1].custom_id,{id:'10'})
-  assert.equal(posts.length,2)
-  assert.match(posts[1].content,/Часть 1/)
+  assert.equal(posts.length,3)
+  assert.match(posts[2].content,/Часть 1/)
   assert.match(partial.content,/Опубликовано частей — 1/)
   assert.match(partial.content,/суточный лимит/)
-  assert.equal(requests,3)
+  assert.equal(requests,4)
 })
 
 const record=(n=1000)=>JSON.stringify(['UserA',' Тест'.repeat(n),''])

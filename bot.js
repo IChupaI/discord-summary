@@ -1,6 +1,6 @@
 import {state} from './state.js'
 import { Client, ApplicationCommandType, GatewayIntentBits as G, Events, MessageFlags, PermissionFlagsBits as P } from 'discord.js'
-import { accessible, collect, period, ask, publishBatches, deliver, cooldown } from './core.js'
+import { accessible, collect, period, minuteWindow, maxMinutes, ask, publishBatches, deliver, cooldown } from './core.js'
 
 const zone=process.env.TIME_ZONE || 'Europe/Moscow'
 period('24',zone)
@@ -95,16 +95,27 @@ async function handle(i) {
     return i.update({content:'Источник — <#'+channel+'>. После выбора периода опубликую сводку в <#'+i.channelId+'>. Часовой пояс — '+zone+notice,components:[row(
       button('here:'+channel+':24','Последние 24 часа'),
       button('here:'+channel+':48','Последние 2 дня'),
-      button('hereDate:'+channel,'Своя дата'))]})
+      button('hereDate:'+channel,'Своя дата'),
+      button('hereMinutes:'+channel,'Последние N минут'))]})
   }
   if(['open','date','run','publish','publishDate'].includes(action)) return reply('Меню устарело. Используйте /summary.')
   if(action==='hereDate') return i.showModal({title:'Календарный день',custom_id:'here:'+id,
     components:[row({type:4,style:1,custom_id:'day',label:'Дата в формате ДД.ММ.ГГГГ',placeholder:'15.04.2026',required:true})]})
+  if(action==='hereMinutes') return i.showModal({title:'Сводка за последние N минут',custom_id:'here:'+id+':minutes',
+    components:[row({type:4,style:1,custom_id:'minutes',label:'Количество минут от 1 до '+maxMinutes,
+      placeholder:'Например, 45',min_length:1,max_length:4,required:true})]})
   if(action!=='here') return
-  let range
-  try {range=period(value || i.fields.getTextInputValue('day'),zone)}
-  catch {return reply('Укажите существующую дату с 2015 года по сегодня в формате ДД.ММ.ГГГГ.')}
-  const scope=[id,value || range[0].toISODate(),zone]
+  let range,windowKey=value
+  try {
+    if(value==='minutes') windowKey=minuteWindow(i.fields.getTextInputValue('minutes'))
+    const input=windowKey || i.fields.getTextInputValue('day').trim()
+    if(!windowKey && !/^\d{2}\.\d{2}\.\d{4}$/.test(input)) throw Error('date')
+    range=period(input,zone)
+  } catch {
+    return reply(value==='minutes'?'Введите целое число минут от 1 до '+maxMinutes+'.':
+      'Укажите существующую дату с 2015 года по сегодня в формате ДД.ММ.ГГГГ.')
+  }
+  const scope=[id,windowKey || range[0].toISODate(),zone]
   const destination=i.channelId
   const jobKey=JSON.stringify([destination,scope])
   if(publishing.has(jobKey)) return reply('Сводка за этот период уже готовится в этом чате.')
@@ -129,8 +140,9 @@ async function handle(i) {
     const {source}=await check()
     const {rows,refs,ids}=await collect(source,...range)
     if(!rows.length) return i.editReply('За этот период сообщений участников нет.')
-    const archive=!value && range[1].equals(range[0].plus({days:1}))
-    const header='**Сводка из <#'+id+'>** · '+range.map(d=>d.toFormat('dd.MM.yyyy HH:mm')).join(' — ')+' ('+zone+')'
+    const archive=!windowKey && range[1].equals(range[0].plus({days:1}))
+    const duration=value==='minutes'?' · '+range[1].diff(range[0],'minutes').minutes+' мин.':''
+    const header='**Сводка из <#'+id+'>**'+duration+' · '+range.map(d=>d.toFormat('dd.MM.yyyy HH:mm')).join(' — ')+' ('+zone+')'
     const progress=async until=>{
       const text='Готово частей — '+posted.length+'. Жду доступную квоту Groq. Продолжу автоматически <t:'+Math.ceil(until/1000)+':R>.'
       await i.editReply(text).catch(()=>{})
