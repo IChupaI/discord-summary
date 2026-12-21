@@ -1,5 +1,5 @@
 import {state} from './state.js'
-import { Client, GatewayIntentBits as G, Events, MessageFlags, PermissionFlagsBits as P, AttachmentBuilder } from 'discord.js'
+import { Client, ApplicationCommandType, GatewayIntentBits as G, Events, MessageFlags, PermissionFlagsBits as P, AttachmentBuilder } from 'discord.js'
 import { accessible, collect, period, cachedSummary, cooldown } from './core.js'
 
 const zone=process.env.TIME_ZONE || 'Europe/Moscow'
@@ -12,19 +12,34 @@ const privateFlags=MessageFlags.Ephemeral
 const active=new Set()
 const menuLimited=cooldown(10000)
 const runLimited=cooldown(30000)
-client.once(Events.ClientReady,c=>console.log('Бот готов',c.user.tag))
-client.on(Events.MessageCreate,async m=>{
-  if(!m.guild || m.author.bot || !/^!(summary|limits)$/i.test(m.content.trim())) return
-  if(menuLimited(m.author.id+":"+m.content.trim().toLowerCase())) return
+const commands=[
+  {name:'summary',description:'Выбрать канал и период, затем опубликовать пересказ в выбранном канале'},
+  {name:'limits',description:'Показать в чате лимиты Groq и статистику бота за 24 часа'}
+]
+const registering=new Set()
+async function register(guild) {
+  if(!guild.available || registering.has(guild.id)) return
+  registering.add(guild.id)
   try {
-    if(m.content.trim().toLowerCase()==='!limits') {
-      await m.channel.send({content:state.report()})
-      return
+    const existing=await guild.commands.fetch()
+    for(const spec of commands) {
+      const current=existing.find(c=>c.type===ApplicationCommandType.ChatInput && c.name===spec.name)
+      if(!current) await guild.commands.create({...spec,type:ApplicationCommandType.ChatInput})
+      else if(current.description!==spec.description || current.options.length)
+        await guild.commands.edit(current.id,{description:spec.description,options:[]})
     }
-    await m.channel.send({content:'Выберите канал и период. Бот опубликует пересказ в выбранном канале.',
-      components:[row(button('open:'+m.author.id,'Выбрать канал'))]})
-  } catch {console.error('Не удалось отправить меню. Проверьте права бота.')}
+    console.log('Команды /summary и /limits готовы на сервере',guild.id)
+  } catch(e) {
+    console.error('Ошибка регистрации команд на сервере',guild.id,e.code || e.name,
+      'Проверьте Guild Install и applications.commands.')
+  } finally {registering.delete(guild.id)}
+}
+client.once(Events.ClientReady,async c=>{
+  console.log('Бот готов',c.user.tag)
+  for(const guild of c.guilds.cache.values()) await register(guild)
 })
+client.on(Events.GuildCreate,register)
+client.on(Events.GuildAvailable,guild=>{if(client.isReady()) return register(guild)})
 
 function canPublish(channel,member,bot) {
   return accessible(channel,member,bot) &&
@@ -32,18 +47,23 @@ function canPublish(channel,member,bot) {
 }
 
 async function handle(i) {
-  const [action,id,value]=i.customId.split(':')
   const reply=content=>i.reply({content,flags:privateFlags})
-  if(action==='open' || action==='page') {
-    if(action==='open' && id!==i.user.id) return reply('Введите !summary для своего меню.')
-    if(action==='open') await i.deferReply({flags:privateFlags})
+  const slash=i.isChatInputCommand()
+  if(slash) {
+    if(!commands.some(c=>c.name===i.commandName)) return
+    if(menuLimited(i.user.id+':'+i.commandName)) return reply('Подождите 10 секунд перед повтором команды.')
+    if(i.commandName==='limits') return i.reply({content:state.report()})
+  }
+  const [action,id,value]=slash?['summary']:i.customId.split(':')
+  if(action==='summary' || action==='page') {
+    if(slash) await i.deferReply({flags:privateFlags})
     else await i.deferUpdate()
     const channels=[...i.guild.channels.cache.values()]
       .filter(c=>canPublish(c,i.member,i.guild.members.me))
       .sort((a,b)=>a.position-b.position)
     if(!channels.length) return i.editReply({content:'Нужен канал, где вы и бот можете читать историю и отправлять сообщения.',components:[]})
     const last=Math.ceil(channels.length/25)-1
-    const page=action==='open'?0:Math.min(Number(id),last)
+    const page=slash?0:Math.min(Number(id),last)
     const options=channels.slice(page*25,page*25+25).map(c=>({
       label:c.name,value:c.id,description:c.parent?.name || 'Без категории'}))
     const components=[row({type:3,custom_id:'select',placeholder:'Текстовый канал',options})]
@@ -60,7 +80,7 @@ async function handle(i) {
       button('publish:'+channel+':48','Последние 2 дня'),
       button('publishDate:'+channel,'Своя дата'))]})
   }
-  if(action==='date' || action==='run') return reply('Меню устарело. Введите !summary заново. Теперь сводка публикуется в выбранном канале.')
+  if(['open','date','run'].includes(action)) return reply('Меню устарело. Используйте /summary.')
   if(action==='publishDate') return i.showModal({title:'Календарный день',custom_id:'publish:'+id,
     components:[row({type:4,style:1,custom_id:'day',label:'Дата в формате ДД.ММ.ГГГГ',placeholder:'15.04.2026',required:true})]})
   if(action!=='publish') return
@@ -108,7 +128,7 @@ async function handle(i) {
   } finally {active.delete(i.user.id)}
 }
 client.on(Events.InteractionCreate,i=>{
-  if(!i.inCachedGuild() || !(i.isButton() || i.isStringSelectMenu() || i.isModalSubmit())) return
+  if(!i.inCachedGuild() || !(i.isChatInputCommand() || i.isButton() || i.isStringSelectMenu() || i.isModalSubmit())) return
   return handle(i).catch(async e=>{
     console.error(e.name,e.code || (e.message.startsWith('API ')?e.message:'Ошибка обработки'))
     const content=e.code===50013 || e.code===50001?'Нет доступа к выбранному каналу. Проверьте права бота.':e.message==='API 429'?(e.until?'Лимит Groq. Повторите <t:'+Math.ceil(e.until/1000)+':R>.':'Лимит Groq. Сервис не сообщил время ожидания.'):e.message==='API 401'?'Администратору нужно проверить GROQ_API_KEY.':'Не удалось подготовить результат. Проверьте права Discord, ключ и лимиты Groq или попробуйте позже.'

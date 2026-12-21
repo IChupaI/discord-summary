@@ -124,8 +124,8 @@ test('actual quota headers, local usage, retry time and expiry',()=>{
   db.close()
 })
 
-import {Client, Events, MessageFlags} from 'discord.js'
-test('Private menu, publication in source channel only, cache and !limits',async t=>{
+import {Client, Events, MessageFlags, GuildApplicationCommandManager} from 'discord.js'
+test('Slash commands, private menu, publication in source channel only, cache and /limits',async t=>{
   let client,requests=0
   const original={DISCORD_TOKEN:process.env.DISCORD_TOKEN,GROQ_API_KEY:process.env.GROQ_API_KEY}
   for(const name of Object.keys(original)) process.env[name]='offline'
@@ -145,7 +145,30 @@ test('Private menu, publication in source channel only, cache and !limits',async
     return Response.json({choices:[{message:{content:'UserA поделился видео.'}}],usage:{total_tokens:500}})
   })
   await import('./bot.js')
-  const message=client.listeners(Events.MessageCreate).at(-1)
+  assert.equal(client.listenerCount(Events.MessageCreate),0)
+  client.application={id:'123'}
+  const log=t.mock.method(console,'log',()=>{})
+  const registered=[]
+  const server={id:'456',client,available:true}
+  server.commands=new GuildApplicationCommandManager(server)
+  const path='/applications/123/guilds/456/commands'
+  t.mock.method(client.rest,'get',async route=>{
+    assert.equal(route,path)
+    return [...registered]
+  })
+  t.mock.method(client.rest,'post',async(route,{body})=>{
+    assert.equal(route,path)
+    const result={...body,id:String(registered.length+100),guild_id:server.id,application_id:'123',options:[]}
+    registered.push(result)
+    return result
+  })
+  const startup=client.listeners(Events.ClientReady).at(-1)
+  await startup({user:{tag:'offline'},guilds:{cache:new Map([[server.id,server]])}})
+  assert.deepEqual(registered.map(c=>c.name),['summary','limits'])
+  assert.ok(registered.every(c=>c.type===1 && c.description.length>0 && c.description.length<=100))
+  await client.listeners(Events.GuildCreate).at(-1)(server)
+  assert.equal(registered.length,2)
+  assert.equal(log.mock.calls.filter(call=>call.arguments[0].includes('Команды /summary')).length,2)
   const click=client.listeners(Events.InteractionCreate).at(-1)
   const link='https://discord.com/channels/1/2/3'
   const entry={id:'3',createdTimestamp:Date.now()-10000,content:'https://youtu.be/abcd1234',author:{username:'UserA'},url:link,attachments:new Map()}
@@ -157,23 +180,27 @@ test('Private menu, publication in source channel only, cache and !limits',async
   const readOnly={...channel,id:'8',permissionsFor:()=>({has:p=>Array.isArray(p)})}
   const cache=new Map([['2',channel],['8',readOnly]])
   const guild={channels:{cache,fetch:async id=>cache.get(id)},members:{me:{},fetch:async({user})=>({id:user})}}
-  let sent
-  const cmd=content=>message({content,guild,author:member,channel:{send:async body=>{sent=body}}})
-  await cmd('!summary')
-  const first=sent.components[0].components[0].custom_id
+  async function cmd(commandName) {
+    let answer,flags
+    await click({guild,member,user:member,commandName,inCachedGuild:()=>true,isChatInputCommand:()=>true,
+      deferReply:async body=>{flags=body.flags},editReply:async body=>{answer=body},
+      reply:async body=>{answer=body;flags=body.flags}})
+    return {answer,flags}
+  }
   async function press(customId,user=member) {
     const flags=[]
     let answer
     const respond=async body=>{answer=body}
-    await click({customId,user,guild,member,channelId:'9',values:['2'],inCachedGuild:()=>true,
+    await click({customId,user,guild,member,isChatInputCommand:()=>false,channelId:'9',values:['2'],inCachedGuild:()=>true,
       isButton:()=>customId!=='select',isStringSelectMenu:()=>customId==='select',
       reply:respond,editReply:respond,update:respond,showModal:respond,
       deferReply:async body=>{flags.push(body.flags)}})
     if(flags.length) assert.deepEqual(flags,[MessageFlags.Ephemeral])
     return answer
   }
-  assert.equal((await press(first,{id:'6'})).flags,MessageFlags.Ephemeral)
-  const menu=await press(first)
+  const {answer:menu,flags}=await cmd('summary')
+  assert.equal(flags,MessageFlags.Ephemeral)
+  assert.match((await cmd('summary')).answer.content,/10 секунд/)
   const select=menu.components[0].components[0]
   assert.deepEqual(select.options.map(o=>o.value),['2'])
   const buttons=(await press(select.custom_id)).components[0].components
@@ -186,7 +213,7 @@ test('Private menu, publication in source channel only, cache and !limits',async
   assert.equal(posts.length,1)
   const summary=posts[0]
   assert.deepEqual(summary.allowedMentions,{parse:[]})
-  assert.doesNotMatch(sent.content,/UserA/)
+  assert.doesNotMatch(menu.content,/UserA/)
   assert.match(summary.content,/UserA поделился видео/)
   assert.ok(summary.content.includes(link))
   assert.doesNotMatch(summary.content,/youtu\.be/)
@@ -203,7 +230,8 @@ test('Private menu, publication in source channel only, cache and !limits',async
   assert.match(await press(buttons[0].custom_id,{id:'7'}),/Публикация отменена/)
   assert.ok(revoked)
   assert.equal(posts.length,2)
-  await cmd('!limits')
+  const {answer:sent,flags:limitFlags}=await cmd('limits')
+  assert.equal(limitFlags,undefined)
   assert.match(sent.content,/из кеша/)
   assert.equal(requests,1)
 })
