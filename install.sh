@@ -19,7 +19,7 @@ if [[ ! -f $cfg ]]; then
   unset token key
 fi
 install -d -m 755 "$app"
-install -m 644 bot.js state.js core.js core.test.js package.json package-lock.json "$app/"
+install -m 644 bot.js state.js core.js core.test.js features.test.js package.json package-lock.json "$app/"
 install -m 644 discord-summary.service /etc/systemd/system/
 cd "$app"
 npm ci --ignore-scripts --no-audit --no-fund

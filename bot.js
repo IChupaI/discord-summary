@@ -1,6 +1,8 @@
-import {state} from './state.js'
+import {state,cacheTTL} from './state.js'
+import {randomUUID} from 'node:crypto'
+import {DateTime} from 'luxon'
 import { Client, ApplicationCommandType, GatewayIntentBits as G, Events, MessageFlags, PermissionFlagsBits as P } from 'discord.js'
-import { accessible, collect, period, hourWindow, maxHours, ask, publishBatches, deliver, cooldown } from './core.js'
+import { accessible, collect, expandContext, period, hourWindow, maxHours, ask, publishBatches, deliver, cooldown } from './core.js'
 
 const zone=process.env.TIME_ZONE || 'Europe/Moscow'
 period('24',zone)
@@ -29,6 +31,7 @@ const menuLimited=cooldown(10000)
 const runLimited=cooldown(30000)
 const commands=[
   {name:'summary',description:'Выбрать источник и период, затем опубликовать пересказ здесь'},
+  {name:'unread',description:'Личная сводка с последнего запроса в выбранном канале'},
   {name:'limits',description:'Показать в чате лимиты Groq и статистику бота за 24 часа'}
 ]
 const registering=new Set()
@@ -43,7 +46,7 @@ async function register(guild) {
       else if(current.description!==spec.description || current.options.length)
         await guild.commands.edit(current.id,{description:spec.description,options:[]})
     }
-    console.log('Команды /summary и /limits готовы на сервере',guild.id)
+    console.log('Команды /summary, /unread и /limits готовы на сервере',guild.id)
   } catch(e) {
     console.error('Ошибка регистрации команд на сервере',guild.id,e.code || e.name,
       'Проверьте Guild Install и applications.commands.')
@@ -62,6 +65,52 @@ function canPublish(target,member,bot) {
   return [member,bot].every(actor=>actor && target.permissionsFor(actor)?.has(P.ViewChannel | send))
 }
 
+function periodMenu(i,channel,personal) {
+  const mode=personal?':private':''
+  const warning=channel===i.channelId?'':'\nСводку увидят и те, у кого нет доступа к исходному каналу.'
+  const visibility=personal?'Сводка будет видна только вам.':'После выбора периода опубликую сводку в <#'+i.channelId+'>.'+warning
+  return i.update({content:'Источник — <#'+channel+'>. '+visibility+'\nЧасовой пояс — '+zone,components:[
+    row(button('here:'+channel+':24'+mode,'Последние 24 часа'),
+      button('hereDate:'+channel+mode,'Своя дата'),button('hereHours:'+channel+mode,'Последние N часов')),
+    row({type:2,style:2,custom_id:'visibility:'+channel+(personal?':public':':private'),
+      label:personal?'Опубликовать в чате':'Только для меня'})
+  ]})
+}
+
+async function sourceAccess(i,id) {
+  const source=await i.guild.channels.fetch(id,{force:true})
+  const member=await i.guild.members.fetch({user:i.user.id,force:true})
+  if(!accessible(source,member,i.guild.members.me))
+    throw Object.assign(Error('access'),{notice:'Публикация отменена. Нет доступа к истории исходного канала.'})
+  return {source,member}
+}
+
+function contextButton(i,source,personal,entries) {
+  const token=randomUUID()
+  const data={source,destination:i.channelId,owner:personal?i.user.id:null,items:entries.map(e=>e.context)}
+  state.remember('context:'+token,JSON.stringify(data),cacheTTL(true))
+  return [row({type:2,style:2,label:'Добавить контекст',custom_id:'context:'+token})]
+}
+
+async function showContext(i,token,selecting) {
+  await i.deferReply({flags:privateFlags})
+  const saved=state.receipt('context:'+token)
+  if(!saved) return i.editReply('Срок действия кнопки истёк. Запросите новую сводку.')
+  const {source:id,destination,owner,items}=JSON.parse(saved)
+  if(destination!==i.channelId || (owner && owner!==i.user.id)) return i.editReply('Эта сводка недоступна.')
+  const {source}=await sourceAccess(i,id)
+  if(!selecting && items.length>1) {
+    const options=items.map((item,n)=>({label:(n+1)+'. '+item.label,value:String(n)}))
+    return i.editReply({content:'Выберите пункт сводки. Подробности увидите только вы.',
+      components:[row({type:3,custom_id:'expand:'+token,placeholder:'Выберите пункт',options})]})
+  }
+  const index=selecting?Number(i.values[0]):0
+  if(!Number.isInteger(index) || !items[index]) return i.editReply('Пункт недоступен.')
+  const content=await expandContext(source,items[index])
+  await sourceAccess(i,id)
+  return i.editReply({content,flags:MessageFlags.SuppressEmbeds,allowedMentions:{parse:[]}})
+}
+
 async function handle(i) {
   const reply=content=>i.reply({content,flags:privateFlags})
   const slash=i.isChatInputCommand()
@@ -70,7 +119,10 @@ async function handle(i) {
     if(menuLimited(i.user.id+':'+i.commandName)) return reply('Подождите 10 секунд перед повтором команды.')
     if(i.commandName==='limits') return i.reply({content:state.report()})
   }
-  const [action,id,value]=slash?['summary']:i.customId.split(':')
+  let [action,id,value,visibility]=slash?['summary']:i.customId.split(':')
+  if(action==='context' || action==='expand') return showContext(i,id,action==='expand')
+  const unread=slash?i.commandName==='unread':action==='unreadSelect' || (action==='page' && value==='unread')
+  const pageMode=unread?':unread':''
   if(action==='summary' || action==='page') {
     if(slash) await i.deferReply({flags:privateFlags})
     else await i.deferUpdate()
@@ -82,32 +134,35 @@ async function handle(i) {
     const page=slash?0:Math.min(Number(id),last)
     const options=channels.slice(page*25,page*25+25).map(c=>({
       label:c.name,value:c.id,description:c.parent?.name || 'Без категории'}))
-    const components=[row({type:3,custom_id:'select',placeholder:'Откуда взять переписку?',options})]
+    const components=[row({type:3,custom_id:unread?'unreadSelect':'select',placeholder:'Откуда взять переписку?',options})]
     const nav=[]
-    if(page) nav.push(button('page:'+(page-1),'Назад'))
-    if(page<last) nav.push(button('page:'+(page+1),'Далее'))
+    if(page) nav.push(button('page:'+(page-1)+pageMode,'Назад'))
+    if(page<last) nav.push(button('page:'+(page+1)+pageMode,'Далее'))
     if(nav.length) components.push(row(...nav))
-    return i.editReply({content:'Выберите канал ('+(page+1)+'/'+(last+1)+'). Текст и имена участников получит Groq. Пересказ появится здесь, в <#'+i.channelId+'>.',components})
+    const tip=unread?'Сводка только для вас с момента последнего успешного запроса в этом канале. Если отметки нет, возьму последние 24 часа.':'По умолчанию пересказ появится в <#'+i.channelId+'>. Можно выбрать «Только для меня».'
+    return i.editReply({content:'Выберите канал ('+(page+1)+'/'+(last+1)+'). Текст и имена участников получит Groq. '+tip,components})
   }
-  if(action==='select') {
-    const channel=i.values[0]
-    const notice=channel===i.channelId?'':'\nСводку увидят и те, у кого нет доступа к исходному каналу. Выбирайте период, только если перепиской можно поделиться здесь.'
-    return i.update({content:'Источник — <#'+channel+'>. После выбора периода опубликую сводку в <#'+i.channelId+'>. Часовой пояс — '+zone+notice,components:[row(
-      button('here:'+channel+':24','Последние 24 часа'),
-      button('hereDate:'+channel,'Своя дата'),
-      button('hereHours:'+channel,'Последние N часов'))]})
-  }
+  if(action==='select') return periodMenu(i,i.values[0],false)
+  if(action==='visibility') return periodMenu(i,id,value==='private')
+  if(action==='unreadSelect') id=i.values[0]
+  const personal=unread || visibility==='private'
+  const modalMode=value==='private'?':private':''
   if(['open','date','run','publish','publishDate','hereMinutes'].includes(action) ||
     (action==='here' && value && !['24','hours'].includes(value)))
     return reply('Меню устарело. Используйте /summary.')
-  if(action==='hereDate') return i.showModal({title:'Календарный день',custom_id:'here:'+id,
+  if(action==='hereDate') return i.showModal({title:'Календарный день',custom_id:value==='private'?'here:'+id+'::private':'here:'+id,
     components:[row({type:4,style:1,custom_id:'day',label:'Дата в формате ДД.ММ.ГГГГ',placeholder:'15.04.2026',required:true})]})
-  if(action==='hereHours') return i.showModal({title:'Сводка за последние N часов',custom_id:'here:'+id+':hours',
+  if(action==='hereHours') return i.showModal({title:'Сводка за последние N часов',custom_id:'here:'+id+':hours'+modalMode,
     components:[row({type:4,style:1,custom_id:'hours',label:'Количество часов от 1 до '+maxHours,
       placeholder:'Например, 3',min_length:1,max_length:2,required:true})]})
-  if(action!=='here') return
+  if(action!=='here' && !unread) return
   let range,windowKey=value
-  try {
+  if(unread) {
+    const end=DateTime.now().setZone(zone)
+    const last=state.lastRead(i.user.id,id)
+    range=[last?DateTime.fromMillis(last,{zone}):end.minus({hours:24}),end]
+    windowKey=last?'unread-'+last:'24'
+  } else try {
     if(value==='hours') windowKey=hourWindow(i.fields.getTextInputValue('hours'))
     const input=windowKey || i.fields.getTextInputValue('day').trim()
     if(!windowKey && !/^\d{2}\.\d{2}\.\d{4}$/.test(input)) throw Error('date')
@@ -118,7 +173,7 @@ async function handle(i) {
   }
   const scope=[id,windowKey || range[0].toISODate(),zone]
   const destination=i.channelId
-  const jobKey=JSON.stringify([destination,scope])
+  const jobKey=JSON.stringify([destination,scope,personal?i.user.id:null])
   if(publishing.has(jobKey)) return reply('Сводка за этот период уже готовится в этом чате.')
   if(active.has(i.user.id)) return reply('Дождитесь предыдущего пересказа.')
   if(runLimited(i.user.id)) return reply('Между запросами нужно подождать 30 секунд.')
@@ -126,25 +181,30 @@ async function handle(i) {
   publishing.add(jobKey)
   const deadline=Date.now()+720000
   const posted=[]
-  let requested=false
+  let requested=false,privatePosts=0
   try {
     await i.deferReply({flags:privateFlags})
     const check=async()=>{
-      const source=await i.guild.channels.fetch(id,{force:true})
+      const {source,member}=await sourceAccess(i,id)
+      if(personal) return {source}
       const target=destination===id?source:await i.guild.channels.fetch(destination,{force:true})
-      const member=await i.guild.members.fetch({user:i.user.id,force:true})
-      const bot=i.guild.members.me
-      if(!accessible(source,member,bot) || !canPublish(target,member,bot))
-        throw Object.assign(Error('access'),{notice:'Публикация отменена. Вам и боту нужен доступ к истории исходного канала и право писать в чате вызова.'})
+      if(!canPublish(target,member,i.guild.members.me))
+        throw Object.assign(Error('access'),{notice:'Публикация отменена. Нет права писать в чат вызова. Выберите «Только для меня».'})
       return {source,target}
     }
     const {source}=await check()
     const {rows,refs,ids}=await collect(source,...range)
-    if(!rows.length) return i.editReply('За этот период сообщений участников нет.')
     const archive=!windowKey && range[1].equals(range[0].plus({days:1}))
+    const mark=()=>{if(!archive) state.markRead(i.user.id,id,range[1].toMillis())}
+    const noEvents=async()=>{
+      await i.editReply(unread?'Новых содержательных сообщений нет.':'За этот период нет содержательных сообщений участников.')
+      mark()
+    }
+    if(!rows.length) return await noEvents()
     const duration=value==='hours'?' · '+windowKey+' ч.':''
     const header='**Сводка из <#'+id+'>**'+duration+' · '+range.map(d=>d.toFormat('dd.MM.yyyy HH:mm')).join(' — ')+' ('+zone+')'
     const progress=async until=>{
+      if(privatePosts) return
       const text='Готово частей — '+posted.length+'. Жду доступную квоту Groq. Продолжу автоматически <t:'+Math.ceil(until/1000)+':R>.'
       await i.editReply(text).catch(()=>{})
     }
@@ -155,16 +215,26 @@ async function handle(i) {
       },
       publish:async({entries,number,multipart})=>{
         const {target}=await check()
-        const results=await deliver(target,entries,(text,added)=>{
+        const body=(text,added,selected)=>{
           const suffix=(added?' · Дополнение':'')+(multipart?' · Часть '+number:'')
-          return target.send({content:header+suffix+'\n'+text,
-            flags:MessageFlags.SuppressEmbeds,allowedMentions:{parse:[]}})
-        })
+          return {content:header+suffix+'\n'+text,components:contextButton(i,id,personal,selected),
+            flags:MessageFlags.SuppressEmbeds,allowedMentions:{parse:[]}}
+        }
+        if(personal) {
+          const message=body(entries.map(e=>e.line).join('\n'),false,entries)
+          if(!privatePosts) await i.editReply(message)
+          else await i.followUp({...message,flags:privateFlags|MessageFlags.SuppressEmbeds})
+          privatePosts++
+          return
+        }
+        const results=await deliver(target,entries,(text,added,selected)=>target.send(body(text,added,selected)))
         for(const result of results) {
           if(!posted.some(p=>p.url===result.url)) posted.push(result)
         }
       }
     })
+    if(privatePosts) {mark();return}
+    if(!posted.length) return await noEvents()
     const reused=posted.filter(p=>p.reused).length
     const label=reused===posted.length?'Сводка уже есть в канале.':
       posted.length===1?'Сводка опубликована.':'Всего частей — '+posted.length+', новых — '+(posted.length-reused)+'.'
@@ -172,7 +242,12 @@ async function handle(i) {
     const shortLinks='[Начало]('+posted[0].url+') · [Последняя часть]('+posted.at(-1).url+')'
     await i.editReply({content:label+(requested?'':' Из кеша, без нового запроса к Groq.')+' <#'+destination+'> · '+(links.length<1800?links:shortLinks),
       flags:MessageFlags.SuppressEmbeds})
+    mark()
   } catch(e) {
+    if(privatePosts) {
+      await i.followUp({content:'Готово частей — '+privatePosts+'. '+failure(e),flags:privateFlags})
+      return
+    }
     if(posted.length) e.notice='Опубликовано частей — '+posted.length+'. [Начало сводки]('+posted[0].url+'). Остальное не отправлено. '+failure(e)
     throw e
   } finally {active.delete(i.user.id);publishing.delete(jobKey)}

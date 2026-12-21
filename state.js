@@ -6,32 +6,70 @@ import {createHash} from 'node:crypto'
 const SQL=await initSqlJs()
 export const model=process.env.GROQ_MODEL || 'openai/gpt-oss-120b'
 const day=86400000
-export function openStore(file,clock=Date.now) {
+const liveTTL=20*60000, archiveTTL=7*day
+export const cacheTTL=archive=>archive?archiveTTL:liveTTL
+export function openStore(file,clock=Date.now,schedule=setInterval) {
   const db=new SQL.Database(file && fs.existsSync(file)?fs.readFileSync(file):undefined)
   db.run(`CREATE TABLE IF NOT EXISTS cache(k TEXT PRIMARY KEY, digest TEXT, n INTEGER, summary TEXT, expires INTEGER);
     CREATE TABLE IF NOT EXISTS receipts(k TEXT PRIMARY KEY, value TEXT, expires INTEGER);
+    CREATE TABLE IF NOT EXISTS cursors(k TEXT PRIMARY KEY, t INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS events(t INTEGER, kind TEXT, tokens INTEGER);
     CREATE TABLE IF NOT EXISTS quota(id INTEGER PRIMARY KEY, t INTEGER, data TEXT);`)
-  function save() {
-    db.run('DELETE FROM cache WHERE expires<=?',[clock()])
-    db.run('DELETE FROM receipts WHERE expires<=?',[clock()])
-    db.run('DELETE FROM events WHERE t<=?',[clock()-day])
-    if(file) {
+  const version=one('PRAGMA user_version')[0]
+  if(version<2) {
+    // Only archived summaries and their split markers had a lifetime over 20 minutes.
+    // Keep the original creation time instead of restarting the week on upgrade.
+    // Version 1 databases may also contain 30-day entries written after a rollback.
+    const now=clock(), reduction=30*day-archiveTTL
+    const cutoff=now+(version===0?liveTTL:archiveTTL)
+    db.run("UPDATE cache SET expires=expires-? WHERE expires>? OR (k LIKE '%cited-v2%' AND expires>?)",
+      [reduction,cutoff,now+liveTTL])
+    db.run("UPDATE receipts SET expires=expires-? WHERE k LIKE 'split:%' AND expires>?",[reduction,cutoff])
+    db.run('PRAGMA auto_vacuum=FULL')
+    db.run('VACUUM')
+    db.run('PRAGMA user_version=2')
+  }
+  let dirty=false
+  function save(changed=true) {
+    const now=clock()
+    dirty ||= changed
+    for(const [sql,cutoff] of [
+      ['DELETE FROM cache WHERE expires<=?',now],
+      ['DELETE FROM receipts WHERE expires<=?',now],
+      ['DELETE FROM events WHERE t<=?',now-day],
+      ['DELETE FROM quota WHERE t<=?',now-archiveTTL]
+    ]) {
+      db.run(sql,[cutoff])
+      if(db.getRowsModified()) dirty=true
+    }
+    if(file && dirty) {
       fs.writeFileSync(file+'.tmp',db.export(),{mode:0o600})
       fs.renameSync(file+'.tmp',file)
+      dirty=false
     }
   }
   function one(sql,args=[]) {
     return db.exec(sql,args)[0]?.values[0] || []
   }
+  function cursorKey(user,channel) {
+    return createHash('sha256').update(JSON.stringify([user,channel])).digest('hex')
+  }
+  function lastRead(user,channel) {
+    return one('SELECT t FROM cursors WHERE k=?',[cursorKey(user,channel)])[0]
+  }
+  function markRead(user,channel,until) {
+    db.run('INSERT INTO cursors VALUES(?,?) ON CONFLICT(k) DO UPDATE SET t=max(t,excluded.t)',
+      [cursorKey(user,channel),until])
+    save()
+  }
   function receipt(k) {
     return one('SELECT value FROM receipts WHERE k=? AND expires>?',[k,clock()])[0]
   }
-  function remember(k,value,ttl=1200000) {
+  function remember(k,value,ttl=liveTTL) {
     rememberMany([[k,value]],ttl)
   }
-  function rememberMany(pairs,ttl=1200000) {
-    const expires=clock()+ttl
+  function rememberMany(pairs,ttl=liveTTL) {
+    const expires=clock()+Math.min(ttl,archiveTTL)
     for(const [k,value] of pairs)
       db.run('INSERT OR REPLACE INTO receipts VALUES(?,?,?)',[k,value,expires])
     save()
@@ -80,6 +118,10 @@ export function openStore(file,clock=Date.now) {
       const remaining=Math.max(0,Math.floor(Math.min((cap-tokens)*summaries/tokens,Number(q.requests)*summaries/calls)))
       lines.push('По среднему расходу осталось примерно '+remaining+' частей сводок. Другие приложения и восстановление квоты не учтены.')
     }
+    if(file) {
+      const size=fs.statSync(file).size/1024
+      lines.push('База SQLite на диске — '+size.toLocaleString('ru-RU',{maximumFractionDigits:1})+' КиБ')
+    }
     return lines.join('\n')
   }
   const pending=new Map()
@@ -94,7 +136,7 @@ export function openStore(file,clock=Date.now) {
     const input=n && n<rows.length && old===digest(n)
       ? [JSON.stringify({previousSummary:summary}),...rows.slice(n)] : rows
     const job=Promise.resolve().then(()=>generate(input)).then(result=>{
-      db.run('INSERT OR REPLACE INTO cache VALUES(?,?,?,?,?)',[k,full,rows.length,result,clock()+(archive?30*day:1200000)])
+      db.run('INSERT OR REPLACE INTO cache VALUES(?,?,?,?,?)',[k,full,rows.length,result,clock()+cacheTTL(archive)])
       event('summary')
       return result
     }).finally(()=>pending.delete(task))
@@ -102,6 +144,15 @@ export function openStore(file,clock=Date.now) {
     return job
   }
   save()
-  return {cached,receipt,remember,rememberMany,record,report,quota,until:()=>quota().until || 0,close:()=>db.close()}
+  const timer=file?schedule(()=>{
+    try { save(false) }
+    catch(error) { console.error('Ошибка очистки кеша',error.code || error.name) }
+  },10*60000):null
+  timer?.unref()
+  function close() {
+    clearInterval(timer)
+    db.close()
+  }
+  return {lastRead,markRead,cached,receipt,remember,rememberMany,record,report,quota,until:()=>quota().until || 0,close}
 }
 export const state=openStore(process.argv[1]?.endsWith('.test.js')?null:join(process.env.STATE_DIRECTORY || '.', 'summary.sqlite'))

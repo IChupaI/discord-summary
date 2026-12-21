@@ -90,7 +90,8 @@ test('cooldown per user',()=>{
   assert.equal(limited('b'),false)
 })
 import {openStore} from './state.js'
-import {mkdtempSync,unlinkSync,rmdirSync} from 'node:fs'
+import {mkdtempSync,unlinkSync,rmdirSync,readFileSync,writeFileSync,statSync} from 'node:fs'
+import initSqlJs from 'sql.js'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 test('persistent cache, TTL, edits, deletion, rolling window and archive',async()=>{
@@ -116,9 +117,87 @@ test('persistent cache, TTL, edits, deletion, rolling window and archive',async(
   const first=await db.cached('date',['x'],run,true)
   time+=86400000
   assert.equal(await db.cached('date',['x'],run,true),first)
-  time+=29*86400000
+  time+=6*86400000-1
+  assert.equal(await db.cached('date',['x'],run,true),first)
+  time++
   assert.notEqual(await db.cached('date',['x'],run,true),first)
   db.close()
+  unlinkSync(file)
+  rmdirSync(dir)
+})
+test('upgrade shortens archived lifetimes once and preserves live entries',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'upgrade-'))
+  const file=join(dir,'test.sqlite')
+  const SQL=await initSqlJs(), legacy=new SQL.Database()
+  const day=86400000, time=100*day
+  legacy.run(`CREATE TABLE cache(k TEXT PRIMARY KEY,digest TEXT,n INTEGER,summary TEXT,expires INTEGER);
+    CREATE TABLE receipts(k TEXT PRIMARY KEY,value TEXT,expires INTEGER);`)
+  for(const [key,expiry] of [['old',time+22*day],['recent',time+24*day],['live',time+60000]]) {
+    legacy.run("INSERT INTO cache VALUES(?,'hash',1,'sample',?)",[key,expiry])
+    legacy.run("INSERT INTO receipts VALUES(?,'1',?)",['split:'+key,expiry])
+  }
+  writeFileSync(file,legacy.export())
+  legacy.close()
+  for(let i=0;i<2;i++) {
+    const store=openStore(file,()=>time)
+    store.close()
+    const disk=new SQL.Database(readFileSync(file))
+    for(const table of ['cache','receipts']) {
+      assert.deepEqual(disk.exec('SELECT expires FROM '+table+' ORDER BY expires')[0].values,
+        [[time+60000],[time+day]])
+    }
+    disk.close()
+  }
+  unlinkSync(file)
+  rmdirSync(dir)
+})
+test('a database that has already seen seven-day retention can contain newer 30-day rollback entries',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'rollback-'))
+  const file=join(dir,'test.sqlite')
+  const SQL=await initSqlJs(), legacy=new SQL.Database()
+  const day=86400000, time=100*day
+  legacy.run(`CREATE TABLE cache(k TEXT PRIMARY KEY,digest TEXT,n INTEGER,summary TEXT,expires INTEGER);
+    PRAGMA user_version=1;`)
+  for(const [key,expiry] of [['cited-v2-older',time+3*day],['cited-v2-fresh',time+29*day],
+    ['brief-v1-recent',time+2*day],['cited-v2-active',time+60000]]) {
+    legacy.run("INSERT INTO cache VALUES(?,'hash',1,'sample',?)",[key,expiry])
+  }
+  writeFileSync(file,legacy.export())
+  legacy.close()
+  openStore(file,()=>time).close()
+  const disk=new SQL.Database(readFileSync(file))
+  assert.deepEqual(disk.exec('SELECT expires FROM cache ORDER BY expires')[0].values,
+    [[time+60000],[time+2*day],[time+6*day]])
+  disk.close()
+  unlinkSync(file)
+  rmdirSync(dir)
+})
+test('idle cleanup reclaims disk space, reports file size and leaves newer summaries',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'cleanup-'))
+  const file=join(dir,'test.sqlite')
+  const day=86400000
+  let time=100*day,tick
+  const store=openStore(file,()=>time,(fn,interval)=>{
+    assert.equal(interval,600000)
+    tick=fn
+  })
+  await store.cached('first',['a'],async()=>'x'.repeat(100000),true)
+  store.remember('split:first','1',7*day)
+  store.remember('name','sample')
+  store.record(new Response(),100)
+  time+=day
+  await store.cached('second',['b'],async()=>'new',true)
+  const before=statSync(file).size
+  assert.ok(store.report().includes('База SQLite на диске — '+(before/1024).toLocaleString('ru-RU')+' КиБ'))
+  time+=6*day
+  tick()
+  assert.ok(statSync(file).size<before)
+  const SQL=await initSqlJs(), disk=new SQL.Database(readFileSync(file))
+  assert.deepEqual(disk.exec('SELECT summary FROM cache')[0].values,[['new']])
+  for(const table of ['receipts','events','quota'])
+    assert.equal(disk.exec('SELECT count(*) FROM '+table)[0].values[0][0],0)
+  disk.close()
+  store.close()
   unlinkSync(file)
   rmdirSync(dir)
 })
@@ -179,10 +258,10 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   })
   const startup=client.listeners(Events.ClientReady).at(-1)
   await startup({user:{tag:'offline'},guilds:{cache:new Map([[server.id,server]])}})
-  assert.deepEqual(registered.map(c=>c.name),['summary','limits'])
+  assert.deepEqual(registered.map(c=>c.name),['summary','unread','limits'])
   assert.ok(registered.every(c=>c.type===1 && c.description.length>0 && c.description.length<=100))
   await client.listeners(Events.GuildCreate).at(-1)(server)
-  assert.equal(registered.length,2)
+  assert.equal(registered.length,3)
   assert.equal(log.mock.calls.filter(call=>call.arguments[0].includes('Команды /summary')).length,2)
   const click=client.listeners(Events.InteractionCreate).at(-1)
   const link='https://discord.com/channels/1/2/3'
@@ -303,7 +382,7 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   assert.equal(posts.length,2)
   assert.equal(requests,2)
   channel.messages.fetch=async()=>new Map([['1',older]])
-  assert.match(await submit('1','15'),/сообщений участников нет/)
+  assert.match(await submit('1','15'),/нет содержательных сообщений/)
   assert.equal(requests,2)
   channel.messages.fetch=async()=>new Map(['3','4','5','6','7','8'].map(id=>[id,{...entry,id,content:' Тест'.repeat(500)}]))
   const partial=await submit('12','10')
@@ -561,7 +640,7 @@ test('sort reversed model output chronologically including exact cache hits',asy
   const store=openStore(null)
   t.after(()=>store.close())
   const msgs=[['2000000000000000200','Later'],['2000000000000000100','Earlier']].map(([id,name])=>({
-    id,author:{username:name},content:'hello',createdTimestamp:now.toMillis()-100,attachments:new Map(),
+    id,author:{username:name},content:'schedule',createdTimestamp:now.toMillis()-100,attachments:new Map(),
     url:'https://discord.com/channels/1/2/'+id}))
   const history=await collect({messages:{fetch:async()=>new Map(msgs.map(m=>[m.id,m]))}},now.minus({days:1}),now)
   let calls=0
