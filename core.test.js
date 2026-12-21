@@ -671,3 +671,106 @@ test('seven detailed points fit Discord in order, even when reloaded from cache'
   }
   assert.equal(calls,1)
 })
+
+test('Discord reply context is restricted to this channel and selected period',async t=>{
+  const store=openStore(null)
+  t.after(()=>store.close())
+  const message=(id,text,ref,channelId='source')=>({
+    id:String(id),author:{username:'Robot'+id},content:text,
+    createdTimestamp:now.toMillis()-(100-id)*1000,url:'https://discord.com/channels/1/2/'+id,
+    attachments:new Map(),reference:ref?{channelId,messageId:String(ref)}:null
+  })
+  const messages=[
+    message(1,'Вне периода'),
+    message(2,'Когда запустим маяк? https://example.org/X'),
+    message(3,'После проверки, в полдень',2),
+    message(4,'ok',2,'elsewhere'),
+    message(5,'да',1)
+  ]
+  const channel={id:'source',messages:{fetch:async()=>new Map(messages.map(m=>[m.id,m]))}}
+  const read=()=>collect(channel,now.minus({seconds:98}),now,store)
+  const history=await read()
+  const rows=history.rows.map(r=>JSON.parse(r))
+  assert.equal(rows.length,4)
+  assert.deepEqual(rows[1][3].replyTo,['Robot2','Когда запустим маяк?','ссылка'])
+  assert.equal(rows[2].length,3)
+  assert.equal(rows[3].length,3)
+  assert.doesNotMatch(history.rows.join(''),/example.org|Вне периода/)
+  let calls=0
+  async function run(history) {
+    let output
+    await publishBatches({...history,scope:['source','24'],store,generate:async input=>{
+      calls++
+      assert.match(input,/replyTo/)
+      return JSON.stringify({points:[
+        {source:2,author:'Robot3',topic:'Запуск маяка',detail:'предложил включить маяк в полдень после проверки.'},
+        {source:1,author:'Robot2',topic:'Запуск маяка',detail:'спросил, когда запустят маяк.'}
+      ]})
+    },publish:async part=>{output=part.summary}})
+    return output
+  }
+  const output=await run(history)
+  assert.equal(output.split('**Запуск маяка**').length,2)
+  assert.match(output,/Robot2.*\/2\)\n- .*Robot3.*полдень.*\/3\)/)
+  assert.equal(await run(await read()),output)
+  assert.equal(calls,1)
+  messages[1].content='Когда включаем запасной маяк?'
+  await run(await read())
+  assert.equal(calls,2)
+})
+
+test('short replies at batch boundaries get background but no extra citations or generation on cache hits',async t=>{
+  const store=openStore(null)
+  t.after(()=>store.close())
+  const refs=refsFor(2).map((r,i)=>({...r,time:now.toMillis()+i*1000}))
+  const rows=['Включить маяк во вторник?','Подходит'].map(text=>JSON.stringify(['UserA',text,'']))
+  const calls=[]
+  const run=async scope=>{
+    const posts=[]
+    await publishBatches({scope:[scope],rows,refs,store,generate:async data=>{
+      calls.push(data)
+      if(data.includes('\n')) throw Error('API 413')
+      return points('обсудил дату')
+    },publish:async part=>posts.push(part.summary)})
+    return posts
+  }
+  const posts=await run('context')
+  assert.equal(calls.length,3)
+  assert.deepEqual(JSON.parse(calls[2].slice(2))[3].nearby,[['UserA','Включить маяк во вторник?','']])
+  assert.equal(posts[1],bullet('обсудил дату',1))
+  assert.deepEqual(await run('context'),posts)
+  assert.equal(calls.length,3)
+  refs[1].time+=3600000
+  await run('gap')
+  assert.doesNotMatch(calls.at(-1),/nearby|маяк/)
+})
+
+test('incremental update recovers question omitted from previous summary and keeps its topic on delivery',async t=>{
+  const store=openStore(null)
+  t.after(()=>store.close())
+  const refs=refsFor(3).map((r,i)=>({...r,time:now.toMillis()+i*1000}))
+  const rows=['Проверил лампу','Во вторник включаем маяк?','Да, если будет туман.'].map(text=>JSON.stringify(['UserA',text,'']))
+  const calls=[],sent=[]
+  const target={id:'5',messages:{fetch:async()=>({url:'existing'})}}
+  async function run(n) {
+    await publishBatches({scope:['update'],rows:rows.slice(0,n),refs,store,generate:async data=>{
+      calls.push(data)
+      const points=[{source:1,author:'UserA',topic:'Запуск маяка',detail:'проверил лампу.'}]
+      if(n===3) points.push({source:3,author:'UserA',topic:'Запуск маяка',detail:'согласился включить маяк во вторник при тумане.'})
+      return JSON.stringify({points})
+    },publish:async part=>deliver(target,part.entries,async text=>{
+      sent.push(text)
+      return {id:String(sent.length),url:'sent'}
+    },store)})
+  }
+  await run(2)
+  await run(3)
+  await run(3)
+  assert.equal(calls.length,2)
+  assert.match(calls[1],/previousSummary/)
+  assert.match(calls[1],/nearby.*Во вторник включаем маяк/)
+  assert.equal(sent.length,2)
+  assert.match(sent[1],/^\*\*Запуск маяка\*\*\n/)
+  assert.ok(sent[1].includes(refs[2].url))
+  assert.ok(!sent[1].includes(refs[0].url))
+})
