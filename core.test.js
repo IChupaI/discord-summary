@@ -123,3 +123,63 @@ test('actual quota headers, local usage, retry time and expiry',()=>{
   assert.match(db.report(),/токенов — 0/)
   db.close()
 })
+
+import {Client, Events, MessageFlags} from 'discord.js'
+test('Discord menu, private response, links, cache and !limits without external connections',async t=>{
+  let client,requests=0
+  const original={DISCORD_TOKEN:process.env.DISCORD_TOKEN,GROQ_API_KEY:process.env.GROQ_API_KEY}
+  for(const name of Object.keys(original)) process.env[name]='offline'
+  t.after(async()=>{
+    for(const [name,value] of Object.entries(original)) {
+      if(value===undefined) delete process.env[name]
+      else process.env[name]=value
+    }
+    await client?.destroy()
+  })
+  t.mock.method(Client.prototype,'login',async function(){ client=this })
+  t.mock.method(globalThis,'fetch',async(url,opts)=>{
+    requests++
+    const input=JSON.parse(opts.body).messages[1].content
+    assert.match(input,/UserA/)
+    assert.doesNotMatch(input,/youtu\.be/)
+    return Response.json({choices:[{message:{content:'UserA поделился видео.'}}],usage:{total_tokens:500}})
+  })
+  await import('./bot.js')
+  const message=client.listeners(Events.MessageCreate).at(-1)
+  const click=client.listeners(Events.InteractionCreate).at(-1)
+  const link='https://discord.com/channels/1/2/3'
+  const entry={id:'3',createdTimestamp:Date.now()-10000,content:'https://youtu.be/abcd1234',author:{username:'UserA'},url:link,attachments:new Map()}
+  const channel={id:'2',type:0,name:'chat',permissionsFor:()=>({has:()=>true}),messages:{fetch:async()=>new Map([['3',entry]])}}
+  const member={id:'4'}
+  const guild={channels:{cache:new Map([['2',channel]]),fetch:async()=>channel},members:{me:{},fetch:async()=>member}}
+  let sent
+  const cmd=content=>message({content,guild,author:member,channel:{send:async body=>{sent=body}}})
+  await cmd('!summary')
+  const first=sent.components[0].components[0].custom_id
+  async function press(customId,user=member) {
+    const flags=[]
+    let answer
+    const respond=async body=>{answer=body}
+    await click({customId,user,guild,member,values:['2'],inCachedGuild:()=>true,
+      isButton:()=>customId!=='select',isStringSelectMenu:()=>customId==='select',
+      reply:respond,editReply:respond,update:respond,showModal:respond,
+      deferReply:async body=>{flags.push(body.flags)}})
+    if(flags.length) assert.deepEqual(flags,[MessageFlags.Ephemeral])
+    return answer
+  }
+  assert.equal((await press(first,{id:'6'})).flags,MessageFlags.Ephemeral)
+  const menu=await press(first)
+  const select=menu.components[0].components[0]
+  assert.equal(select.options[0].value,'2')
+  const buttons=(await press(select.custom_id)).components[0].components
+  assert.equal((await press(buttons[2].custom_id)).custom_id,'run:2')
+  const summary=await press(buttons[0].custom_id)
+  assert.match(summary.content,/UserA поделился видео/)
+  assert.ok(summary.content.includes(link))
+  assert.doesNotMatch(summary.content,/youtu\.be/)
+  assert.equal(summary.flags,MessageFlags.SuppressEmbeds)
+  await press(buttons[0].custom_id,{id:'5'})
+  await cmd('!limits')
+  assert.match(sent.content,/из кеша/)
+  assert.equal(requests,1)
+})

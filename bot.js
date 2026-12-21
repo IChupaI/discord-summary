@@ -8,14 +8,14 @@ const client=new Client({intents:[G.Guilds,G.GuildMessages,G.MessageContent],
   allowedMentions:{parse:[],repliedUser:false}})
 const row=(...components)=>({type:1,components})
 const button=(custom_id,label)=>({type:2,style:1,custom_id,label})
-const privateFlags=MessageFlags.Ephemeral | MessageFlags.SuppressEmbeds
+const privateFlags=MessageFlags.Ephemeral
 const active=new Set()
 const menuLimited=cooldown(10000)
 const runLimited=cooldown(30000)
 client.once(Events.ClientReady,c=>console.log('Бот готов',c.user.tag))
 client.on(Events.MessageCreate,async m=>{
   if(!m.guild || m.author.bot || !/^!(summary|limits)$/i.test(m.content.trim())) return
-  if(menuLimited(m.author.id)) return
+  if(menuLimited(m.author.id+":"+m.content.trim().toLowerCase())) return
   try {
     if(m.content.trim().toLowerCase()==='!limits') {
       await m.channel.send({content:state.report()})
@@ -97,7 +97,7 @@ async function handle(i) {
 }
 client.on(Events.InteractionCreate,i=>{
   if(!i.inCachedGuild() || !(i.isButton() || i.isStringSelectMenu() || i.isModalSubmit())) return
-  handle(i).catch(async e=>{
+  return handle(i).catch(async e=>{
     console.error(e.name,e.code || (e.message.startsWith('API ')?e.message:'Ошибка обработки'))
     const content=e.message==='API 429'?(e.until?'Лимит Groq. Повторите <t:'+Math.ceil(e.until/1000)+':R>.':'Лимит Groq. Сервис не сообщил время ожидания.'):e.message==='API 401'?'Администратору нужно проверить GROQ_API_KEY.':'Не удалось подготовить результат. Проверьте права Discord, ключ и лимиты Groq или попробуйте позже.'
     try {
