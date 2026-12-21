@@ -237,9 +237,12 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   assert.equal(summary.flags,MessageFlags.SuppressEmbeds)
   const reused=await press(buttons[0].custom_id,{id:'5'})
   assert.match(reused.content,/уже есть/)
+  assert.match(reused.content,/Из кеша/)
+  assert.doesNotMatch(confirmation.content,/Из кеша/)
   assert.match(reused.content,/discord\.com\/channels\/1\/9\/7/)
   assert.equal(posts.length,1)
   const elsewhere=await press(buttons[0].custom_id,{id:'11'},'10')
+  assert.match(elsewhere.content,/Из кеша/)
   assert.match(elsewhere.content,/channels\/1\/10\/7/)
   assert.equal(otherPosts.length,1)
   assert.equal(posts.length,1)
@@ -368,8 +371,8 @@ test('SQLite restart: recover interrupted delivery, reuse existing posts and rep
     const result=[]
     await publishBatches({scope:['chan','24'],rows,ids:['a','b','c'],refs:refsFor(20),store:db,
       generate:async input=>{generations.push(input);return points('answer '+generations.length)},
-      publish:async({number,deliveryKey})=>{
-        result.push(await deliver(target,deliveryKey,async()=>{
+      publish:async({number,entries})=>{
+        result.push(...await deliver(target,entries,async()=>{
           if(blocked && number===2) throw Error('Discord unavailable')
           sent.push(number)
           const id=String(sent.length)
@@ -413,7 +416,7 @@ test('interrupted generation resumes at next part and edits invalidate only chan
       if(calls.length===2) throw Error('API 429')
       return points('OK')
     },
-    publish:part=>deliver(target,part.deliveryKey,async()=>{
+    publish:part=>deliver(target,part.entries,async()=>{
       sent.push(part.number)
       return {id:String(sent.length),url:'url'}
     },store)})
@@ -427,25 +430,25 @@ test('interrupted generation resumes at next part and edits invalidate only chan
   await run()
   assert.equal(calls.length,5)
   assert.match(calls.at(-1),/previousSummary/)
-  assert.deepEqual(sent,[1,2,3,3])
+  assert.deepEqual(sent,[1,2,3])
   rows[1]=record(1703)
   await run()
   assert.equal(calls.length,6)
   assert.equal(calls.at(-1),'1 '+rows[1])
-  assert.deepEqual(sent,[1,2,3,3,2])
+  assert.deepEqual(sent,[1,2,3,2])
   rows.pop()
   ids.pop()
   await run()
   assert.equal(calls.length,7)
   assert.equal(calls.at(-1),'1 '+rows[2])
-  assert.deepEqual(sent,[1,2,3,3,2])
+  assert.deepEqual(sent,[1,2,3,2])
 })
 
 test('temporary Discord lookup error never causes a duplicate',async()=>{
   const db=openStore(null)
-  db.remember('key','10')
-  const target={messages:{fetch:async()=>{throw Error('offline')}}}
-  await assert.rejects(deliver(target,'key',()=>assert.fail('duplicate'),db),/offline/)
+  db.remember('9:key','10')
+  const target={id:'9',messages:{fetch:async()=>{throw Error('offline')}}}
+  await assert.rejects(deliver(target,[{key:'key'}],()=>assert.fail('duplicate'),db),/offline/)
   db.close()
 })
 
@@ -532,6 +535,139 @@ test('sort reversed model output chronologically including exact cache hits',asy
     const lines=output.split('\n')
     assert.match(lines[0],/Earlier.*2000000000000000100/)
     assert.match(lines[1],/Later.*2000000000000000200/)
+  }
+  assert.equal(calls,1)
+})
+
+test('24h: guild name vs profile name after restart, new replies, actual edit, restoration and expiry',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'rolling-'))
+  const file=join(dir,'history.sqlite')
+  let clock=now.toMillis()
+  let store=openStore(file,()=>clock)
+  t.after(()=>{store.close();unlinkSync(file);rmdirSync(dir)})
+  const author={id:'91',username:'Account',globalName:'Profile'}
+  const original={id:'110',author,content:'Проверка датчика 8 мая',url:'https://discord.com/channels/1/2/110',
+    attachments:new Map(),createdTimestamp:clock-60000}
+  const messages=[original]
+  let lookups=0
+  const channel={id:'2',guildId:'1',guild:{members:{fetch:async id=>{
+    lookups++
+    assert.equal(id,'91')
+    return {displayName:'Guild Name'}
+  }}},messages:{fetch:async()=>new Map(messages.map(m=>[m.id,m]))}}
+  const posted=new Map(),sends=[],inputs=[]
+  const target={id:'destination',messages:{fetch:async({message})=>{
+    if(!posted.has(message)) throw Object.assign(Error('unknown'),{code:10008})
+    return posted.get(message)
+  }}}
+  const run=async()=>{
+    const [a,b]=period('24','Europe/Moscow',DateTime.fromMillis(clock))
+    const history=await collect(channel,a,b,store)
+    const result=[]
+    await publishBatches({...history,scope:[channel.id,'24','Europe/Moscow'],store,
+      generate:async input=>{
+        inputs.push(input)
+        const previous=input.startsWith('{"previousSummary"')
+        const detail=previous?'перефразирование':inputs.length===1?'предложил 8 мая':'уточнил дату'
+        const points=[{source:1,author:'Guild Name',detail}]
+        if(messages.length>1) points.push({source:2,author:'Guild Name',detail:'добавил время встречи'})
+        return JSON.stringify({points})
+      },
+      publish:async({entries})=>{
+        result.push(...await deliver(target,entries,async text=>{
+          sends.push(text)
+          const id=String(sends.length)
+          posted.set(id,{id,url:'posted/'+id})
+          return posted.get(id)
+        },store))
+      }})
+    return result
+  }
+  await run()
+  assert.match(sends[0],/Guild Name.*8 мая/)
+  store.close()
+  store=openStore(file,()=>clock)
+  original.author.globalName='Different profile'
+  original.member={displayName:'Different nickname'}
+  clock+=60000
+  assert.deepEqual(await run(),[{url:'posted/1',reused:true}])
+  assert.equal(lookups,1)
+  assert.equal(inputs.length,1)
+  assert.equal(sends.length,1)
+  posted.delete('1')
+  await run()
+  assert.equal(sends[0],sends[1])
+  assert.equal(inputs.length,1)
+  messages.push({...original,id:'111',url:'https://discord.com/channels/1/2/111',content:'в 09:15'})
+  await run()
+  assert.equal(inputs.length,2)
+  assert.match(inputs[1],/previousSummary/)
+  assert.doesNotMatch(inputs[1],/Проверка датчика 8 мая/)
+  assert.equal(sends.length,3)
+  assert.match(sends[2],/время встречи.*111/)
+  assert.doesNotMatch(sends[2],/110|перефразирование/)
+  await run()
+  assert.equal(inputs.length,2)
+  assert.equal(sends.length,3)
+  original.content='Уточнение: 9 мая'
+  original.editedTimestamp=clock
+  await run()
+  assert.equal(inputs.length,3)
+  assert.match(sends[3],/уточнил дату.*110/)
+  assert.doesNotMatch(sends[3],/111/)
+  clock+=1200000
+  delete original.member
+  delete messages[1].member
+  await run()
+  assert.equal(inputs.length,4)
+  assert.equal(sends.length,5)
+})
+
+test('24h: aging out a whole part does not move or regenerate the next two',async t=>{
+  let time=now.toMillis()
+  const store=openStore(null,()=>time)
+  t.after(()=>store.close())
+  const rows=[0,1,2].map(n=>({id:String(n+100),author:{id:'23',username:'UserA'},
+    content:' Тест'.repeat(1600),attachments:new Map(),url:'https://discord.com/channels/1/2/'+(n+100),
+    createdTimestamp:time-86400000+n*300000}))
+  const channel={id:'2',messages:{fetch:async()=>new Map(rows.map(m=>[m.id,m]))}}
+  let calls=0
+  const run=async()=>{
+    const range=period('24','UTC',DateTime.fromMillis(time))
+    const history=await collect(channel,...range,store)
+    let text=''
+    await publishBatches({...history,scope:['2','24','UTC'],store,generate:async()=>points('summary'+(++calls)),
+      publish:async part=>{text+=part.summary}})
+    return text
+  }
+  assert.match(await run(),/summary1.*summary2.*summary3/)
+  time+=60000
+  const text=await run()
+  assert.doesNotMatch(text,/summary1/)
+  assert.match(text,/summary2.*summary3/)
+  assert.equal(calls,3)
+  rows[1]={...rows[1],id:'105',url:'https://discord.com/channels/1/2/105',createdTimestamp:time-1000}
+  const replaced=await run()
+  assert.match(replaced,/105/)
+  assert.doesNotMatch(replaced,/101/)
+  assert.equal(calls,4)
+})
+
+test('seven detailed points fit Discord in order, even when reloaded from cache',async t=>{
+  const store=openStore(null)
+  t.after(()=>store.close())
+  const rows=Array.from({length:7},(_,i)=>record(1+i))
+  const detail='Обсуждал дату, причины и итоги встречи. '.repeat(6)
+  let calls=0
+  for(let n=0;n<2;n++) {
+    const pages=[]
+    await publishBatches({scope:['7','24'],store,rows,refs:refsFor(7),generate:async()=>{
+      calls++
+      return JSON.stringify({points:rows.map((_,i)=>({author:'UserA',source:7-i,detail}))})
+    },publish:async part=>pages.push(part.summary)})
+    assert.ok(pages.length>1)
+    assert.ok(pages.every(p=>p.length<=1800))
+    assert.deepEqual(pages.join('\n').split('\n'),rows.map((_,i)=>bullet(detail.trim(),i)))
   }
   assert.equal(calls,1)
 })

@@ -114,6 +114,7 @@ async function handle(i) {
   publishing.add(jobKey)
   const deadline=Date.now()+720000
   const posted=[]
+  let requested=false
   try {
     await i.deferReply({flags:privateFlags})
     const check=async()=>{
@@ -135,14 +136,20 @@ async function handle(i) {
       await i.editReply(text).catch(()=>{})
     }
     await publishBatches({scope,rows,refs,ids,archive,
-      generate:data=>ask(data,{deadline,onWait:progress}),
-      publish:async({summary,number,total,deliveryKey})=>{
+      generate:data=>{
+        requested=true
+        return ask(data,{deadline,onWait:progress})
+      },
+      publish:async({entries,number,multipart})=>{
         const {target}=await check()
-        const suffix=total===1?'':' · Часть '+number
-        const result=await deliver(target,destination+':'+deliveryKey,()=>target.send({
-          content:header+suffix+'\n'+summary,flags:MessageFlags.SuppressEmbeds,allowedMentions:{parse:[]}
-        }))
-        posted.push(result)
+        const results=await deliver(target,entries,(text,added)=>{
+          const suffix=(added?' · Дополнение':'')+(multipart?' · Часть '+number:'')
+          return target.send({content:header+suffix+'\n'+text,
+            flags:MessageFlags.SuppressEmbeds,allowedMentions:{parse:[]}})
+        })
+        for(const result of results) {
+          if(!posted.some(p=>p.url===result.url)) posted.push(result)
+        }
       }
     })
     const reused=posted.filter(p=>p.reused).length
@@ -150,7 +157,7 @@ async function handle(i) {
       posted.length===1?'Сводка опубликована.':'Всего частей — '+posted.length+', новых — '+(posted.length-reused)+'.'
     const links=posted.map((p,n)=>'['+(posted.length===1?'Перейти к пересказу':'Часть '+(n+1))+']('+p.url+')').join(' · ')
     const shortLinks='[Начало]('+posted[0].url+') · [Последняя часть]('+posted.at(-1).url+')'
-    await i.editReply({content:label+' <#'+destination+'> · '+(links.length<1800?links:shortLinks),
+    await i.editReply({content:label+(requested?'':' Из кеша, без нового запроса к Groq.')+' <#'+destination+'> · '+(links.length<1800?links:shortLinks),
       flags:MessageFlags.SuppressEmbeds})
   } catch(e) {
     if(posted.length) e.notice='Опубликовано частей — '+posted.length+'. [Начало сводки]('+posted[0].url+'). Остальное не отправлено. '+failure(e)

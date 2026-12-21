@@ -28,7 +28,12 @@ export function openStore(file,clock=Date.now) {
     return one('SELECT value FROM receipts WHERE k=? AND expires>?',[k,clock()])[0]
   }
   function remember(k,value,ttl=1200000) {
-    db.run('INSERT OR REPLACE INTO receipts VALUES(?,?,?)',[k,value,clock()+ttl])
+    rememberMany([[k,value]],ttl)
+  }
+  function rememberMany(pairs,ttl=1200000) {
+    const expires=clock()+ttl
+    for(const [k,value] of pairs)
+      db.run('INSERT OR REPLACE INTO receipts VALUES(?,?,?)',[k,value,expires])
     save()
   }
   function event(kind,tokens=null) {
@@ -78,9 +83,9 @@ export function openStore(file,clock=Date.now) {
     return lines.join('\n')
   }
   const pending=new Map()
-  async function cached(scope,rows,generate,archive=false) {
+  async function cached(scope,rows,generate,archive=false,identities=rows) {
     const k=JSON.stringify([model,scope])
-    const digest=n=>createHash('sha256').update(JSON.stringify(rows.slice(0,n))).digest('hex')
+    const digest=n=>createHash('sha256').update(JSON.stringify(identities.slice(0,n))).digest('hex')
     const full=digest(rows.length)
     const task=k+full
     if(pending.has(task)) return pending.get(task)
@@ -97,6 +102,6 @@ export function openStore(file,clock=Date.now) {
     return job
   }
   save()
-  return {cached,receipt,remember,record,report,quota,until:()=>quota().until || 0,close:()=>db.close()}
+  return {cached,receipt,remember,rememberMany,record,report,quota,until:()=>quota().until || 0,close:()=>db.close()}
 }
 export const state=openStore(process.argv[1]?.endsWith('.test.js')?null:join(process.env.STATE_DIRECTORY || '.', 'summary.sqlite'))
