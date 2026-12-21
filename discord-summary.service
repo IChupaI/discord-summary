@@ -1,0 +1,19 @@
+[Unit]
+Description=Discord Summary (Groq)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+WorkingDirectory=/opt/discord-summary
+EnvironmentFile=/etc/discord-summary.env
+ExecStart=/usr/bin/node bot.js
+Restart=always
+RestartSec=15
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
