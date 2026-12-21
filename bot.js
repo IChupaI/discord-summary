@@ -1,6 +1,6 @@
 import {state} from './state.js'
 import { Client, ApplicationCommandType, GatewayIntentBits as G, Events, MessageFlags, PermissionFlagsBits as P, AttachmentBuilder } from 'discord.js'
-import { accessible, collect, period, ask, publishBatches, cooldown } from './core.js'
+import { accessible, collect, period, ask, publishBatches, deliver, cooldown } from './core.js'
 
 const zone=process.env.TIME_ZONE || 'Europe/Moscow'
 period('24',zone)
@@ -135,7 +135,7 @@ async function handle(i) {
     const denied='Публикация отменена. Вам и боту нужны права на чтение истории и отправку сообщений в этом канале.'
     const channel=await check()
     if(!channel) return i.editReply(denied)
-    const {rows,refs}=await collect(channel,...range)
+    const {rows,refs,ids}=await collect(channel,...range)
     if(!rows.length && !refs.length) return i.editReply('За этот период сообщений участников нет.')
     const archive=!value && range[1].equals(range[0].plus({days:1}))
     const header='**<#'+id+'>** · '+range.map(d=>d.toFormat('dd.MM.yyyy HH:mm')).join(' — ')+' ('+zone+')'
@@ -143,24 +143,30 @@ async function handle(i) {
       const text='Готово частей — '+posted.length+'. Жду доступную квоту Groq. Продолжу автоматически <t:'+Math.ceil(until/1000)+':R>.'
       await i.editReply(text).catch(()=>{})
     }
-    await publishBatches({scope,rows,refs,archive,
+    await publishBatches({scope,rows,refs,ids,archive,
       generate:data=>ask(data,{deadline,onWait:progress}),
-      publish:async({summary,refs,number,total})=>{
+      publish:async({summary,refs,number,total,deliveryKey})=>{
         const target=await check()
         if(!target) throw Object.assign(Error('access'),{notice:denied})
-        const suffix=total===1?'':' · Часть '+number+(number===total?' (последняя)':'')
-        const payload=formatPart(header+suffix,summary,refs)
-        if(payload.files.length && !target.permissionsFor(i.guild.members.me)?.has(P.AttachFiles))
-          throw Object.assign(Error('files'),{notice:'Боту нужно право «Прикреплять файлы» для списка ссылок.'})
-        const message=await target.send(payload)
-        posted.push(message.url)
+        const suffix=total===1?'':' · Часть '+number
+        const result=await deliver(target,deliveryKey,async()=>{
+          const payload=formatPart(header+suffix,summary,refs)
+          if(payload.files.length && !target.permissionsFor(i.guild.members.me)?.has(P.AttachFiles))
+            throw Object.assign(Error('files'),{notice:'Боту нужно право «Прикреплять файлы» для списка ссылок.'})
+          return target.send(payload)
+        })
+        posted.push(result)
       }
     })
-    const label=posted.length>1?'Готово частей — '+posted.length+'. Канал':'Опубликовано в'
-    await i.editReply({content:label+' <#'+id+'> · [Перейти к пересказу]('+posted[0]+')',
+    const reused=posted.filter(p=>p.reused).length
+    const label=reused===posted.length?'Сводка уже есть в канале.':
+      posted.length===1?'Сводка опубликована.':'Всего частей — '+posted.length+', новых — '+(posted.length-reused)+'.'
+    const links=posted.map((p,n)=>'['+(posted.length===1?'Перейти к пересказу':'Часть '+(n+1))+']('+p.url+')').join(' · ')
+    const shortLinks='[Начало]('+posted[0].url+') · [Последняя часть]('+posted.at(-1).url+')'
+    await i.editReply({content:label+' <#'+id+'> · '+(links.length<1800?links:shortLinks),
       flags:MessageFlags.SuppressEmbeds})
   } catch(e) {
-    if(posted.length) e.notice='Опубликовано частей — '+posted.length+'. [Начало сводки]('+posted[0]+'). Остальное не отправлено. '+failure(e)
+    if(posted.length) e.notice='Опубликовано частей — '+posted.length+'. [Начало сводки]('+posted[0].url+'). Остальное не отправлено. '+failure(e)
     throw e
   } finally {active.delete(i.user.id);publishing.delete(jobKey)}
 }

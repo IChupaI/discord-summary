@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {DateTime} from 'luxon'
-import {period,collect,accessible,batches,publishBatches,clean} from './core.js'
+import {period,collect,accessible,batches,publishBatches,deliver,clean} from './core.js'
 const now=DateTime.fromISO('2026-04-04T12:00Z')
 test('24/48 hours',()=>{
   for(const n of [24,48]){
@@ -171,8 +171,8 @@ test('Slash commands, private menu, publication in source channel only, cache an
   const entry={id:'3',createdTimestamp:Date.now()-10000,content:'https://youtu.be/abcd1234',author:{username:'UserA'},url:link,attachments:new Map()}
   const posts=[]
   const channel={id:'2',type:0,name:'chat',
-    send:async payload=>{posts.push(payload);return {url:'https://discord.com/channels/1/2/7'}},
-    permissionsFor:actor=>({has:p=>Array.isArray(p) || actor.id!=='7'}),messages:{fetch:async()=>new Map([['3',entry]])}}
+    send:async payload=>{posts.push(payload);return {id:'7',url:'https://discord.com/channels/1/2/7'}},
+    permissionsFor:actor=>({has:p=>Array.isArray(p) || actor.id!=='7'}),messages:{fetch:async opt=>opt.message?{id:'7',url:'https://discord.com/channels/1/2/7'}:new Map([['3',entry]])}}
   const member={id:'4'}
   const readOnly={...channel,id:'8',permissionsFor:()=>({has:p=>Array.isArray(p)})}
   const cache=new Map([['2',channel],['8',readOnly]])
@@ -215,18 +215,19 @@ test('Slash commands, private menu, publication in source channel only, cache an
   assert.ok(summary.content.includes(link))
   assert.doesNotMatch(summary.content,/youtu\.be/)
   assert.equal(summary.flags,MessageFlags.SuppressEmbeds)
-  await press(buttons[0].custom_id,{id:'5'})
-  assert.equal(posts.length,2)
-  assert.equal(posts[1].content.includes(link),true)
+  const reused=await press(buttons[0].custom_id,{id:'5'})
+  assert.match(reused.content,/уже есть/)
+  assert.match(reused.content,/discord\.com\/channels\/1\/2\/7/)
+  assert.equal(posts.length,1)
   const blocked=await press('publish:8:24',{id:'6'})
   assert.match(blocked,/Публикация отменена/)
   const fetchHistory=channel.messages.fetch
   let revoked=false
-  channel.messages.fetch=async()=>{revoked=true;return fetchHistory()}
+  channel.messages.fetch=async options=>{revoked=true;return fetchHistory(options)}
   guild.members.fetch=async()=>({id:revoked?'7':'5'})
   assert.match((await press(buttons[0].custom_id,{id:'7'})).content,/Публикация отменена/)
   assert.ok(revoked)
-  assert.equal(posts.length,2)
+  assert.equal(posts.length,1)
   const {answer:sent,flags:limitFlags}=await cmd('limits')
   assert.equal(limitFlags,undefined)
   assert.match(sent.content,/из кеша/)
@@ -234,8 +235,8 @@ test('Slash commands, private menu, publication in source channel only, cache an
   guild.members.fetch=async()=>member
   channel.messages.fetch=async()=>new Map(['3','4','5','6','7','8'].map(id=>[id,{...entry,id,content:' Тест'.repeat(500)}]))
   const partial=await press(buttons[1].custom_id,{id:'10'})
-  assert.equal(posts.length,3)
-  assert.match(posts[2].content,/Часть 1/)
+  assert.equal(posts.length,2)
+  assert.match(posts[1].content,/Часть 1/)
   assert.match(partial.content,/Опубликовано частей — 1/)
   assert.match(partial.content,/суточный лимит/)
   assert.equal(requests,3)
@@ -309,6 +310,9 @@ test('oversize requests split again and keep links in the correct part',async t=
     generate,publish:async p=>posts.push(p)})
   assert.deepEqual(calls,[record(1)+'\n'+record(2),record(1),record(2)])
   assert.deepEqual(posts.map(p=>p.refs.length),[0,1])
+  await publishBatches({scope:['oversize'],rows:[record(1),record(2)],refs:[{index:1,url:'url'}],
+    generate,publish:async()=>{}})
+  assert.equal(calls.length,3)
   const text='🚀 пример'.repeat(90)
   const split=batches([JSON.stringify(['A',text,'видео'])],100).flat()
   assert.ok(split.length>1)
@@ -318,4 +322,104 @@ test('rate limit retries have a hard stop',async t=>{
   const {generate,waits}=simulate(t,Array.from({length:4},()=>throttled('TPM',1)))
   await assert.rejects(generate('data'),/429/)
   assert.equal(waits.length,3)
+})
+
+test('SQLite restart: recover interrupted delivery, reuse existing posts and repair a single missing post',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'summary-'))
+  const file=join(dir,'test.sqlite')
+  let now=100000000
+  let db=openStore(file,()=>now)
+  t.after(()=>{db.close();unlinkSync(file);rmdirSync(dir)})
+  const rows=[record(1600),record(1601),record(1602)]
+  const generations=[],sent=[],visible=new Map()
+  const target={messages:{fetch:async({message,force,cache})=>{
+    assert.equal(force,true)
+    assert.equal(cache,false)
+    if(!visible.has(message)) throw Object.assign(Error('unknown message'),{code:10008})
+    return visible.get(message)
+  }}}
+  let blocked=true
+  const run=async()=>{
+    const result=[]
+    await publishBatches({scope:['chan','24'],rows,ids:['a','b','c'],refs:[],store:db,
+      generate:async input=>{generations.push(input);return 'answer '+generations.length},
+      publish:async({number,deliveryKey})=>{
+        result.push(await deliver(target,deliveryKey,async()=>{
+          if(blocked && number===2) throw Error('Discord unavailable')
+          sent.push(number)
+          const id=String(sent.length)
+          visible.set(id,{id,url:'link'+id})
+          return visible.get(id)
+        },db))
+      }})
+    return result
+  }
+  await assert.rejects(run(),/Discord unavailable/)
+  assert.equal(generations.length,2)
+  assert.deepEqual(sent,[1])
+  db.close()
+  db=openStore(file,()=>now)
+  blocked=false
+  assert.deepEqual((await run()).map(p=>p.reused),[true,false,false])
+  assert.deepEqual(sent,[1,2,3])
+  assert.equal(generations.length,3)
+  assert.deepEqual((await run()).map(p=>p.url),['link1','link2','link3'])
+  visible.delete('2')
+  assert.deepEqual((await run()).map(p=>p.reused),[true,false,true])
+  assert.equal(generations.length,3)
+  assert.deepEqual(sent,[1,2,3,2])
+  rows[2]=record(1610)
+  assert.deepEqual((await run()).map(p=>p.reused),[true,true,false])
+  assert.equal(generations.length,4)
+  now+=1200000
+  assert.deepEqual((await run()).map(p=>p.reused),[false,false,false])
+  assert.equal(generations.length,7)
+})
+
+test('interrupted generation resumes at next part and edits invalidate only changed chunks',async t=>{
+  const store=openStore(null)
+  t.after(()=>store.close())
+  const rows=[record(1700),record(1701),record(1702)]
+  const ids=['1','2','3'],calls=[],sent=[]
+  const target={messages:{fetch:async({message})=>({url:message})}}
+  const run=()=>publishBatches({scope:['chat','48'],store,rows,ids,refs:[],
+    generate:async data=>{
+      calls.push(data)
+      if(calls.length===2) throw Error('API 429')
+      return 'OK'
+    },
+    publish:part=>deliver(target,part.deliveryKey,async()=>{
+      sent.push(part.number)
+      return {id:String(sent.length),url:'url'}
+    },store)})
+  await assert.rejects(run(),/429/)
+  assert.deepEqual(sent,[1])
+  await run()
+  assert.deepEqual(sent,[1,2,3])
+  assert.deepEqual(calls,[rows[0],rows[1],rows[1],rows[2]])
+  rows.push(record(1))
+  ids.push('4')
+  await run()
+  assert.equal(calls.length,5)
+  assert.match(calls.at(-1),/previousSummary/)
+  assert.deepEqual(sent,[1,2,3,3])
+  rows[1]=record(1703)
+  await run()
+  assert.equal(calls.length,6)
+  assert.equal(calls.at(-1),rows[1])
+  assert.deepEqual(sent,[1,2,3,3,2])
+  rows.pop()
+  ids.pop()
+  await run()
+  assert.equal(calls.length,7)
+  assert.equal(calls.at(-1),rows[2])
+  assert.deepEqual(sent,[1,2,3,3,2])
+})
+
+test('temporary Discord lookup error never causes a duplicate',async()=>{
+  const db=openStore(null)
+  db.remember('key','10')
+  const target={messages:{fetch:async()=>{throw Error('offline')}}}
+  await assert.rejects(deliver(target,'key',()=>assert.fail('duplicate'),db),/offline/)
+  db.close()
 })
