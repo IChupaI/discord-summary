@@ -94,7 +94,6 @@ async function handle(i) {
     const notice=channel===i.channelId?'':'\nСводку увидят и те, у кого нет доступа к исходному каналу. Выбирайте период, только если перепиской можно поделиться здесь.'
     return i.update({content:'Источник — <#'+channel+'>. После выбора периода опубликую сводку в <#'+i.channelId+'>. Часовой пояс — '+zone+notice,components:[row(
       button('here:'+channel+':24','Последние 24 часа'),
-      button('here:'+channel+':48','Последние 2 дня'),
       button('hereDate:'+channel,'Своя дата'),
       button('hereMinutes:'+channel,'Последние N минут'))]})
   }
