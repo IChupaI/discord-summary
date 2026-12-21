@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {DateTime} from 'luxon'
 import {Client,Events,MessageFlags} from 'discord.js'
-import {collect,publishBatches,expandContext} from './core.js'
+import {ask,collect,publishBatches,expandContext} from './core.js'
 import {openStore,state} from './state.js'
 
 function message(id,content,ago=1000,name='Demo') {
@@ -172,4 +172,100 @@ test('private mode and unread never publish, context verifies permissions and me
   assert.equal(followups.length,2)
   assert.ok(followups.every(m=>(m.flags & MessageFlags.Ephemeral)!==0))
   assert.equal(publicPosts.length,1)
+})
+
+test('cancelling one subscriber keeps the shared generation alive and caches it',async t=>{
+  const store=openStore(null)
+  t.after(()=>store.close())
+  let release,shared,calls=0
+  const generate=(_input,signal)=>{
+    calls++
+    shared=signal
+    return new Promise(resolve=>{release=resolve})
+  }
+  const abort=new AbortController()
+  const run=signal=>store.cached('scope',['one'],generate,false,['id'],signal)
+  const first=run(abort.signal),second=run()
+  abort.abort()
+  await assert.rejects(first,{name:'AbortError'})
+  assert.equal(shared.aborted,false)
+  release('done')
+  assert.equal(await second,'done')
+  assert.equal(await run(),'done')
+  assert.equal(calls,1)
+})
+
+test('cancellation interrupts quota sleep and history lookup without another request',async t=>{
+  const store=openStore(null)
+  t.after(()=>store.close())
+  const wait=new AbortController()
+  let calls=0
+  const promise=ask('demo',{signal:wait.signal,store,send:async()=>{
+    calls++
+    throw Object.assign(Error('API 429'),{until:Date.now()+60000})
+  },onWait:async()=>wait.abort()})
+  await assert.rejects(promise,{name:'AbortError'})
+  assert.equal(calls,1)
+  const stop=new AbortController(),end=DateTime.now()
+  const job=collect({messages:{fetch:()=>new Promise(()=>{})}},end.minus({hours:1}),end,store,stop.signal)
+  stop.abort()
+  await assert.rejects(job,{name:'AbortError'})
+})
+
+test('stop button aborts Groq, protects ownership and preserves unread position and already sent parts',{timeout:5000},async t=>{
+  let client,calls=0,cancelId,started,notified=0
+  const messages=[1,2,3].map(n=>message(800+n,' Проверка'.repeat(1600+n)))
+  const source=history(messages)
+  source.id='70'
+  const guild={channels:{fetch:async()=>source},members:{me:{},fetch:async()=>({})}}
+  const user={id:'stop-owner'}
+  const interaction={user,guild,channelId:'30',inCachedGuild:()=>true,isChatInputCommand:()=>false,
+    isButton:()=>false,isStringSelectMenu:()=>true}
+  process.env.DISCORD_TOKEN='offline'
+  process.env.GROQ_API_KEY='offline'
+  t.mock.method(Client.prototype,'login',async function(){client=this})
+  t.after(async()=>client?.destroy())
+  const waiting=new Promise(resolve=>{started=resolve})
+  let http
+  t.mock.method(globalThis,'fetch',async(url,opts)=>{
+    calls++
+    if(calls===1) return Response.json({choices:[{message:{content:JSON.stringify({points:[
+      {source:1,author:'Demo',detail:'проверил запуск',highlight:'',related:[]}]})}}]})
+    http=opts.signal
+    started()
+    return new Promise((resolve,reject)=>http.addEventListener('abort',()=>reject(http.reason),{once:true}))
+  })
+  await import('./bot.js?stop')
+  const click=client.listeners(Events.InteractionCreate).at(-1)
+  const edits=[],notices=[]
+  const bookmark=Date.now()-60000
+  state.markRead(user.id,'70',bookmark)
+  const job=click({...interaction,customId:'unreadSelect',values:['70'],
+    deferReply:async function(){this.deferred=true},
+    editReply:async body=>{
+      edits.push(body)
+      const stop=body.components?.flatMap(r=>r.components).find(b=>b.label==='Отменить')
+      if(stop) cancelId=stop.custom_id
+    },followUp:async msg=>notices.push(msg)})
+  await waiting
+  assert.match(cancelId,/^cancel:/)
+  const cancel=async who=>{
+    let answer
+    await click({...interaction,user:who,isButton:()=>true,customId:cancelId,
+      deferUpdate:async()=>{notified++},reply:async msg=>{answer=msg}})
+    return answer
+  }
+  assert.match((await cancel({id:'another'})).content,/недоступна/)
+  assert.equal(http.aborted,false)
+  await cancel(user)
+  await job
+  assert.equal(notified,1)
+  assert.equal(http.aborted,true)
+  assert.equal(calls,2)
+  assert.match(edits.at(-1).content,/проверил запуск/)
+  assert.equal(edits.at(-1).components.length,1)
+  assert.equal(notices[0].flags,MessageFlags.Ephemeral)
+  assert.match(notices[0].content,/остановлена/)
+  assert.equal(state.lastRead(user.id,'70'),bookmark)
+  assert.match((await cancel(user)).content,/завершена/)
 })

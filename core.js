@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto'
 import {countTokens} from 'gpt-tokenizer/encoding/o200k_base'
 import {setTimeout as delay} from 'node:timers/promises'
-import {state,model,cacheTTL} from './state.js'
+import {state,model,cacheTTL,withCancellation} from './state.js'
 import { DateTime } from 'luxon'
 import LinkifyIt from 'linkify-it'
 import { PermissionsBitField as Permissions, ChannelType, escapeMarkdown } from 'discord.js'
@@ -73,7 +73,7 @@ function noise(text) {
   return !words || /^(привет( всем)?|всем привет|здарова|доброе утро|добрый день|добрый вечер|хай|спс|спасибо( большое)?|пожалуйста|ахах(а|ах)*|хах(а|ах)*|лол|кек|hi|hello|thanks|thx)$/iu.test(words)
 }
 
-export async function collect(channel,start,end,store=state) {
+export async function collect(channel,start,end,store=state,signal) {
   let before=String((BigInt(end.toMillis())-1420070400000n)<<22n)
   const rows=[], refs=[], ids=[]
   const seen=new Set(), names=new Map(), saveNames=new Map()
@@ -87,7 +87,8 @@ export async function collect(channel,start,end,store=state) {
     if(!name) {
       let member=m.member
       if(!member && channel.guild && !m.webhookId) {
-        try {member=await channel.guild.members.fetch(uid)} catch { /* departed member */ }
+        try {member=await withCancellation(channel.guild.members.fetch(uid),signal)}
+        catch {signal?.throwIfAborted() /* departed member */ }
       }
       name=clean(member?.displayName || fallback)
       saveNames.set(key,name)
@@ -96,10 +97,12 @@ export async function collect(channel,start,end,store=state) {
     return name
   }
   while(true) {
-    const page=await channel.messages.fetch({before,limit:100,cache:false})
+    signal?.throwIfAborted()
+    const page=await withCancellation(channel.messages.fetch({before,limit:100,cache:false}),signal)
     if (!page.size) break
     const sorted=[...page.values()].sort((a,b)=>BigInt(a.id)>BigInt(b.id)?-1:1)
     for (const m of sorted) {
+      signal?.throwIfAborted()
       if (m.createdTimestamp<start.toMillis()) return finish()
       if (m.createdTimestamp>=end.toMillis() || m.author.bot || m.system || /^!(summary|limits|unread)$/i.test(m.content.trim())) continue
       if(seen.has(m.id)) continue
@@ -315,9 +318,10 @@ export function batches(rows,limit=budget,starts=new Set()) {
 function quotaError(until,daily=false) {
   return Object.assign(Error('API 429'),{until,daily})
 }
-async function request(data,store) {
+async function request(data,store,signal) {
+  const timeout=AbortSignal.timeout(60000)
   const res=await fetch('https://api.groq.com/openai/v1/chat/completions',{
-    method:'POST',signal:AbortSignal.timeout(60000),
+    method:'POST',signal:signal?AbortSignal.any([signal,timeout]):timeout,
     headers:{Authorization:'Bearer '+process.env.GROQ_API_KEY,'Content-Type':'application/json'},
     body:JSON.stringify({model,response_format:responseFormat,max_completion_tokens:outputBudget,reasoning_effort:'low',
       messages:[{role:'system',content:prompt},
@@ -356,37 +360,39 @@ function exclusive(fn) {
   return job
 }
 
-export async function ask(data,{onWait=async()=>{},deadline=Date.now()+720000,
+export async function ask(data,{onWait=async()=>{},deadline=Date.now()+720000,signal,
   sleep=delay,clock=Date.now,store=state,send=request}={}) {
   const needed=tokens(data)+overhead
   let failures=0
   while(true) {
-    const result=await exclusive(async()=>{
+    signal?.throwIfAborted()
+    const result=await withCancellation(exclusive(async()=>{
+      signal?.throwIfAborted()
       if(clock()>=deadline) throw Error('deadline')
       const q=store.quota()
       if(q.until>clock() && q.daily) throw quotaError(q.until,true)
       const refill=q.tokens!=null && Number(q.tokens)<needed ? q.reset : 0
       const waitUntil=Math.max(q.until || 0,refill || 0)
       if(waitUntil>clock()) return {waitUntil}
-      try {return {text:await send(data,store)}}
+      try {return {text:await send(data,store,signal)}}
       catch(e) {
         if(e.message!=='API 429' || e.daily || ++failures>3) throw e
         return {waitUntil:e.until || clock()+60000}
       }
-    })
+    }),signal)
     if(result.text!==undefined) return result.text
     if(result.waitUntil>=deadline) throw quotaError(result.waitUntil)
     await onWait(result.waitUntil)
-    await sleep(Math.max(0,result.waitUntil-clock())+500)
+    await sleep(Math.max(0,result.waitUntil-clock())+500,undefined,{signal})
   }
 }
 
-export function cachedSummary(channel,rows,generate=ask,archive=false,store=state,identities=rows) {
-  return store.cached(channel,rows,input=>{
+export function cachedSummary(channel,rows,generate=ask,archive=false,store=state,identities=rows,signal) {
+  return store.cached(channel,rows,(input,sharedSignal)=>{
     const data=input.join('\n')
     // An incremental summary can be longer than the old messages it replaces.
-    return generate(input!==rows && tokens(data)>budget ? rows.join('\n') : data)
-  },archive,identities)
+    return generate(input!==rows && tokens(data)>budget ? rows.join('\n') : data,{signal:sharedSignal})
+  },archive,identities,signal)
 }
 
 function fingerprint(data) {
@@ -395,10 +401,11 @@ function fingerprint(data) {
 
 // The generation cache and the Discord delivery receipt have separate lifetimes.
 // A failed send must never create a receipt. A missing post may be restored.
-export async function deliver(target,entries,send,store=state) {
+export async function deliver(target,entries,send,store=state,signal) {
   const available=new Map()
   const pending=[]
   for(const entry of entries) {
+    signal?.throwIfAborted()
     const key=target.id+':'+entry.key
     const prior=store.receipt(key)
     if(prior && !available.has(prior)) {
@@ -414,6 +421,7 @@ export async function deliver(target,entries,send,store=state) {
   }
   const results=[...available.values()].filter(Boolean).map(url=>({url,reused:true}))
   if(pending.length) {
+    signal?.throwIfAborted()
     const message=await send(pending.map(p=>p.entry.line).join('\n'),results.length>0,pending.map(p=>p.entry))
     store.rememberMany(pending.map(p=>[p.key,message.id]))
     results.push({url:message.url,reused:false})
@@ -421,7 +429,8 @@ export async function deliver(target,entries,send,store=state) {
   return results
 }
 
-export async function publishBatches({scope,rows,refs,ids=[],archive,generate=ask,publish,store=state}) {
+export async function publishBatches({scope,rows,refs,ids=[],archive,generate=ask,publish,store=state,signal}) {
+  signal?.throwIfAborted()
   // Keep the remaining batch boundaries when the first messages leave a rolling window.
   const rolling=ids.length && rollingHours(scope[1])>0
   const layout='layout:'+fingerprint([model,scope])
@@ -436,6 +445,7 @@ export async function publishBatches({scope,rows,refs,ids=[],archive,generate=as
     store.remember(layout,JSON.stringify(anchors))
   }
   for(let i=0;i<groups.length;i++) {
+    signal?.throwIfAborted()
     const group=groups[i]
     const first=ids[group[0].index] || i
     const fragment=fragments.get(first) || 0
@@ -456,7 +466,7 @@ export async function publishBatches({scope,rows,refs,ids=[],archive,generate=as
     let summary
     if(!split) {
       try {
-        summary=await cachedSummary(key,input,data=>cited(data,group,generate),archive,store,identities)
+        summary=await cachedSummary(key,input,(data,opts)=>cited(data,group,text=>generate(text,opts)),archive,store,identities,signal)
       } catch(e) {
         if(e.message!=='API 413') throw e
         split=true
@@ -476,6 +486,7 @@ export async function publishBatches({scope,rows,refs,ids=[],archive,generate=as
     for(const entry of entries) entry.key='dialog-v1:'+fingerprint([scope,entry.revision])
     const chunks=pages(entries)
     for(const page of chunks) {
+      signal?.throwIfAborted()
       number++
       const summary=page.map(e=>e.line).join('\n')
       await publish({summary,entries:page,number,multipart:groups.length>1 || chunks.length>1})

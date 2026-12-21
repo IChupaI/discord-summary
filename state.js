@@ -8,6 +8,15 @@ export const model=process.env.GROQ_MODEL || 'openai/gpt-oss-120b'
 const day=86400000
 const liveTTL=20*60000, archiveTTL=7*day
 export const cacheTTL=archive=>archive?archiveTTL:liveTTL
+export function withCancellation(promise,signal) {
+  if(!signal) return promise
+  return new Promise((resolve,reject)=>{
+    const stop=()=>reject(signal.reason)
+    if(signal.aborted) stop()
+    else signal.addEventListener('abort',stop,{once:true})
+    promise.then(resolve,reject).finally(()=>signal.removeEventListener('abort',stop))
+  })
+}
 export function openStore(file,clock=Date.now,schedule=setInterval) {
   const db=new SQL.Database(file && fs.existsSync(file)?fs.readFileSync(file):undefined)
   db.run(`CREATE TABLE IF NOT EXISTS cache(k TEXT PRIMARY KEY, digest TEXT, n INTEGER, summary TEXT, expires INTEGER);
@@ -125,23 +134,38 @@ export function openStore(file,clock=Date.now,schedule=setInterval) {
     return lines.join('\n')
   }
   const pending=new Map()
-  async function cached(scope,rows,generate,archive=false,identities=rows) {
+  // Concurrent requests may share a Groq call. Stop the call only when the
+  // last subscriber leaves, and let each caller cancel independently.
+  async function subscribe(task,job,signal) {
+    job.users++
+    try {return await withCancellation(job.promise,signal)}
+    finally {
+      if(--job.users===0 && pending.get(task)===job) {
+        pending.delete(task)
+        job.controller.abort()
+      }
+    }
+  }
+  async function cached(scope,rows,generate,archive=false,identities=rows,signal) {
+    signal?.throwIfAborted()
     const k=JSON.stringify([model,scope])
     const digest=n=>createHash('sha256').update(JSON.stringify(identities.slice(0,n))).digest('hex')
     const full=digest(rows.length)
     const task=k+full
-    if(pending.has(task)) return pending.get(task)
+    if(pending.has(task)) return subscribe(task,pending.get(task),signal)
     const [old,n,summary]=one('SELECT digest,n,summary FROM cache WHERE k=? AND expires>?',[k,clock()])
     if(old===full) {event('hit');return summary}
     const input=n && n<rows.length && old===digest(n)
       ? [JSON.stringify({previousSummary:summary}),...rows.slice(n)] : rows
-    const job=Promise.resolve().then(()=>generate(input)).then(result=>{
+    const job={controller:new AbortController(),users:0}
+    job.promise=Promise.resolve().then(()=>generate(input,job.controller.signal)).then(result=>{
+      job.controller.signal.throwIfAborted()
       db.run('INSERT OR REPLACE INTO cache VALUES(?,?,?,?,?)',[k,full,rows.length,result,clock()+cacheTTL(archive)])
       event('summary')
       return result
-    }).finally(()=>pending.delete(task))
+    }).finally(()=>{if(pending.get(task)===job) pending.delete(task)})
     pending.set(task,job)
-    return job
+    return subscribe(task,job,signal)
   }
   save()
   const timer=file?schedule(()=>{

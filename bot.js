@@ -1,4 +1,4 @@
-import {state,cacheTTL} from './state.js'
+import {state,cacheTTL,withCancellation} from './state.js'
 import {randomUUID} from 'node:crypto'
 import {DateTime} from 'luxon'
 import { Client, ApplicationCommandType, GatewayIntentBits as G, Events, MessageFlags, PermissionFlagsBits as P } from 'discord.js'
@@ -11,7 +11,7 @@ const client=new Client({intents:[G.Guilds,G.GuildMessages,G.MessageContent],
 const row=(...components)=>({type:1,components})
 const button=(custom_id,label)=>({type:2,style:1,custom_id,label})
 const privateFlags=MessageFlags.Ephemeral
-const active=new Set()
+const active=new Map()
 const publishing=new Set()
 
 function failure(e) {
@@ -120,6 +120,13 @@ async function handle(i) {
     if(i.commandName==='limits') return i.reply({content:state.report()})
   }
   let [action,id,value,visibility]=slash?['summary']:i.customId.split(':')
+  if(action==='cancel') {
+    const job=active.get(i.user.id)
+    if(!job || job.token!==id || job.controller.signal.aborted)
+      return reply('Эта генерация уже завершена или недоступна.')
+    job.controller.abort()
+    return i.deferUpdate()
+  }
   if(action==='context' || action==='expand') return showContext(i,id,action==='expand')
   const unread=slash?i.commandName==='unread':action==='unreadSelect' || (action==='page' && value==='unread')
   const pageMode=unread?':unread':''
@@ -177,44 +184,52 @@ async function handle(i) {
   if(publishing.has(jobKey)) return reply('Сводка за этот период уже готовится в этом чате.')
   if(active.has(i.user.id)) return reply('Дождитесь предыдущего пересказа.')
   if(runLimited(i.user.id)) return reply('Между запросами нужно подождать 30 секунд.')
-  active.add(i.user.id)
+  const token=randomUUID(),controller=new AbortController()
+  const {signal}=controller
+  const cancel=row({type:2,style:4,label:'Отменить',custom_id:'cancel:'+token})
+  active.set(i.user.id,{token,controller})
   publishing.add(jobKey)
   const deadline=Date.now()+720000
   const posted=[]
-  let requested=false,privatePosts=0
+  let requested=false,privatePosts=0,firstPrivate
   try {
     await i.deferReply({flags:privateFlags})
+    await i.editReply({content:'Читаю сообщения и готовлю сводку…',components:[cancel]})
     const check=async()=>{
-      const {source,member}=await sourceAccess(i,id)
+      signal.throwIfAborted()
+      const {source,member}=await withCancellation(sourceAccess(i,id),signal)
       if(personal) return {source}
-      const target=destination===id?source:await i.guild.channels.fetch(destination,{force:true})
+      const target=destination===id?source:await withCancellation(i.guild.channels.fetch(destination,{force:true}),signal)
       if(!canPublish(target,member,i.guild.members.me))
         throw Object.assign(Error('access'),{notice:'Публикация отменена. Нет права писать в чат вызова. Выберите «Только для меня».'})
       return {source,target}
     }
     const {source}=await check()
-    const {rows,refs,ids}=await collect(source,...range)
+    const {rows,refs,ids}=await collect(source,...range,state,signal)
+    signal.throwIfAborted()
     const archive=!windowKey && range[1].equals(range[0].plus({days:1}))
     const mark=()=>{if(!archive) state.markRead(i.user.id,id,range[1].toMillis())}
     const noEvents=async()=>{
-      await i.editReply(unread?'Новых содержательных сообщений нет.':'За этот период нет содержательных сообщений участников.')
+      await i.editReply({content:unread?'Новых содержательных сообщений нет.':'За этот период нет содержательных сообщений участников.',components:[]})
+      signal.throwIfAborted()
       mark()
     }
     if(!rows.length) return await noEvents()
     const duration=value==='hours'?' · '+windowKey+' ч.':''
     const header='**Сводка из <#'+id+'>**'+duration+' · '+range.map(d=>d.toFormat('dd.MM.yyyy HH:mm')).join(' — ')+' ('+zone+')'
     const progress=async until=>{
-      if(privatePosts) return
+      if(privatePosts || signal.aborted) return
       const text='Готово частей — '+posted.length+'. Жду доступную квоту Groq. Продолжу автоматически <t:'+Math.ceil(until/1000)+':R>.'
-      await i.editReply(text).catch(()=>{})
+      await i.editReply({content:text}).catch(()=>{})
     }
-    await publishBatches({scope,rows,refs,ids,archive,
-      generate:data=>{
+    await publishBatches({scope,rows,refs,ids,archive,signal,
+      generate:(data,options)=>{
         requested=true
-        return ask(data,{deadline,onWait:progress})
+        return ask(data,{deadline,onWait:progress,signal:options.signal})
       },
       publish:async({entries,number,multipart})=>{
         const {target}=await check()
+        signal.throwIfAborted()
         const body=(text,added,selected)=>{
           const suffix=(added?' · Дополнение':'')+(multipart?' · Часть '+number:'')
           return {content:header+suffix+'\n'+text,components:contextButton(i,id,personal,selected),
@@ -222,18 +237,26 @@ async function handle(i) {
         }
         if(personal) {
           const message=body(entries.map(e=>e.line).join('\n'),false,entries)
-          if(!privatePosts) await i.editReply(message)
-          else await i.followUp({...message,flags:privateFlags|MessageFlags.SuppressEmbeds})
+          if(!privatePosts) {
+            await i.editReply({...message,components:[...message.components,cancel]})
+            firstPrivate=message
+          } else await i.followUp({...message,flags:privateFlags|MessageFlags.SuppressEmbeds})
           privatePosts++
           return
         }
-        const results=await deliver(target,entries,(text,added,selected)=>target.send(body(text,added,selected)))
+        const results=await deliver(target,entries,(text,added,selected)=>target.send(body(text,added,selected)),state,signal)
         for(const result of results) {
           if(!posted.some(p=>p.url===result.url)) posted.push(result)
         }
       }
     })
-    if(privatePosts) {mark();return}
+    signal.throwIfAborted()
+    if(privatePosts) {
+      await i.editReply(firstPrivate)
+      signal.throwIfAborted()
+      mark()
+      return
+    }
     if(!posted.length) return await noEvents()
     const reused=posted.filter(p=>p.reused).length
     const label=reused===posted.length?'Сводка уже есть в канале.':
@@ -241,14 +264,22 @@ async function handle(i) {
     const links=posted.map((p,n)=>'['+(posted.length===1?'Перейти к пересказу':'Часть '+(n+1))+']('+p.url+')').join(' · ')
     const shortLinks='[Начало]('+posted[0].url+') · [Последняя часть]('+posted.at(-1).url+')'
     await i.editReply({content:label+(requested?'':' Из кеша, без нового запроса к Groq.')+' <#'+destination+'> · '+(links.length<1800?links:shortLinks),
-      flags:MessageFlags.SuppressEmbeds})
+      flags:MessageFlags.SuppressEmbeds,components:[]})
+    signal.throwIfAborted()
     mark()
   } catch(e) {
+    const cancelled=signal.aborted
+    const stopped='Генерация остановлена. Уже отправленные части останутся доступны.'
     if(privatePosts) {
-      await i.followUp({content:'Готово частей — '+privatePosts+'. '+failure(e),flags:privateFlags})
+      await i.editReply(firstPrivate)
+      await i.followUp({content:cancelled?stopped:'Готово частей — '+privatePosts+'. '+failure(e),flags:privateFlags})
       return
     }
-    if(posted.length) e.notice='Опубликовано частей — '+posted.length+'. [Начало сводки]('+posted[0].url+'). Остальное не отправлено. '+failure(e)
+    if(cancelled) return await i.editReply({content:posted.length?stopped:'Генерация отменена.',components:[]})
+    if(posted.length) {
+      const notice='Опубликовано частей — '+posted.length+'. [Начало сводки]('+posted[0].url+'). Остальное не отправлено. '+failure(e)
+      throw Object.assign(Error('partial'),{notice})
+    }
     throw e
   } finally {active.delete(i.user.id);publishing.delete(jobKey)}
 }

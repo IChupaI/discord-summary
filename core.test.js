@@ -382,7 +382,7 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   assert.equal(posts.length,2)
   assert.equal(requests,2)
   channel.messages.fetch=async()=>new Map([['1',older]])
-  assert.match(await submit('1','15'),/нет содержательных сообщений/)
+  assert.match((await submit('1','15')).content,/нет содержательных сообщений/)
   assert.equal(requests,2)
   channel.messages.fetch=async()=>new Map(['3','4','5','6','7','8'].map(id=>[id,{...entry,id,content:' Тест'.repeat(500)}]))
   const partial=await submit('12','10')
