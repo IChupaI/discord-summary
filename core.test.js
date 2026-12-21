@@ -218,8 +218,10 @@ test('actual quota headers, local usage, retry time and expiry',()=>{
 import {Client, Events, MessageFlags, PermissionFlagsBits, GuildApplicationCommandManager} from 'discord.js'
 test('Slash commands, private menu, publication only where invoked, cache and /limits',async t=>{
   let client,requests=0
-  const original={DISCORD_TOKEN:process.env.DISCORD_TOKEN,GROQ_API_KEY:process.env.GROQ_API_KEY}
+  const original={DISCORD_TOKEN:process.env.DISCORD_TOKEN,GROQ_API_KEY:process.env.GROQ_API_KEY,
+    LIMITS_USERNAME:process.env.LIMITS_USERNAME}
   for(const name of Object.keys(original)) process.env[name]='offline'
+  process.env.LIMITS_USERNAME='demo.owner'
   t.after(async()=>{
     for(const [name,value] of Object.entries(original)) {
       if(value===undefined) delete process.env[name]
@@ -284,9 +286,9 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
       messages:{fetch:async opt=>{assert.equal(opt.message,'7');assert.ok(list.length);return sent}}})
   }
   const guild={channels:{cache,fetch:async id=>cache.get(id)},members:{me:{},fetch:async({user})=>({id:user})}}
-  async function cmd(commandName) {
+  async function cmd(commandName,user=member) {
     let answer,flags
-    await click({guild,member,user:member,commandName,channelId:'9',inCachedGuild:()=>true,isChatInputCommand:()=>true,
+    await click({guild,member,user,commandName,channelId:'9',inCachedGuild:()=>true,isChatInputCommand:()=>true,
       deferReply:async body=>{flags=body.flags},editReply:async body=>{answer=body},
       reply:async body=>{answer=body;flags=body.flags}})
     return {answer,flags}
@@ -365,9 +367,15 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   assert.match((await press(buttons[0].custom_id,{id:'7'})).content,/Публикация отменена/)
   assert.ok(revoked)
   assert.equal(posts.length,1)
-  const {answer:sent,flags:limitFlags}=await cmd('limits')
-  assert.equal(limitFlags,undefined)
+  const denied=await cmd('limits',{id:'700',username:'other',globalName:'demo.owner',discriminator:'0'})
+  assert.equal(denied.flags,MessageFlags.Ephemeral)
+  assert.match(denied.answer.content,/нет доступа/)
+  assert.doesNotMatch(denied.answer.content,/Groq|SQLite|токенов/)
+  const owner={id:'701',username:'demo.owner',discriminator:'0'}
+  const {answer:sent,flags:limitFlags}=await cmd('limits',owner)
+  assert.equal(limitFlags,MessageFlags.Ephemeral)
   assert.match(sent.content,/из кеша/)
+  assert.match((await cmd('limits',{...owner,id:'702'})).answer.content,/нет доступа/)
   assert.equal(requests,1)
   guild.members.fetch=async()=>member
   assert.match((await submit('24','13')).content,/Из кеша/)

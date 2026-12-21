@@ -22,6 +22,7 @@ export function openStore(file,clock=Date.now,schedule=setInterval) {
   db.run(`CREATE TABLE IF NOT EXISTS cache(k TEXT PRIMARY KEY, digest TEXT, n INTEGER, summary TEXT, expires INTEGER);
     CREATE TABLE IF NOT EXISTS receipts(k TEXT PRIMARY KEY, value TEXT, expires INTEGER);
     CREATE TABLE IF NOT EXISTS cursors(k TEXT PRIMARY KEY, t INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS limits_owner(k TEXT PRIMARY KEY, user_id TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS events(t INTEGER, kind TEXT, tokens INTEGER);
     CREATE TABLE IF NOT EXISTS quota(id INTEGER PRIMARY KEY, t INTEGER, data TEXT);`)
   const version=one('PRAGMA user_version')[0]
@@ -59,6 +60,17 @@ export function openStore(file,clock=Date.now,schedule=setInterval) {
   }
   function one(sql,args=[]) {
     return db.exec(sql,args)[0]?.values[0] || []
+  }
+  // Resolve the configured account once. Never grant access based on a server nickname.
+  function canViewLimits(user,username) {
+    if(!username || !user?.id || user.bot) return false
+    const key=createHash('sha256').update(username).digest('hex')
+    const [bound]=one('SELECT user_id FROM limits_owner WHERE k=?',[key])
+    if(bound) return user.id===bound
+    if(user.discriminator!=='0' || user.username!==username) return false
+    db.run('INSERT INTO limits_owner VALUES(?,?)',[key,user.id])
+    save()
+    return true
   }
   function cursorKey(user,channel) {
     return createHash('sha256').update(JSON.stringify([user,channel])).digest('hex')
@@ -177,6 +189,6 @@ export function openStore(file,clock=Date.now,schedule=setInterval) {
     clearInterval(timer)
     db.close()
   }
-  return {lastRead,markRead,cached,receipt,remember,rememberMany,record,report,quota,until:()=>quota().until || 0,close}
+  return {canViewLimits,lastRead,markRead,cached,receipt,remember,rememberMany,record,report,quota,until:()=>quota().until || 0,close}
 }
 export const state=openStore(process.argv[1]?.endsWith('.test.js')?null:join(process.env.STATE_DIRECTORY || '.', 'summary.sqlite'))

@@ -62,6 +62,26 @@ test('dialogues, bold highlights and validated references agree on replay',async
   assert.match(await expandContext(history([a]),ctx),/удалена/)
 })
 
+test('limits access fails closed and stays bound to the same account across restarts',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'limits-')),file=join(dir,'test.sqlite')
+  const name='demo.owner'
+  const owner={id:'1000000000000000001',username:name,discriminator:'0'}
+  let store=openStore(file)
+  assert.equal(store.canViewLimits(owner,undefined),false)
+  assert.equal(store.canViewLimits({...owner,bot:true},name),false)
+  assert.equal(store.canViewLimits({...owner,discriminator:'1234'},name),false)
+  assert.equal(store.canViewLimits({...owner,username:'other',displayName:name},name),false)
+  assert.equal(store.canViewLimits(owner,name),true)
+  store.close()
+  store=openStore(file,()=>Date.now()+8*86400000)
+  assert.equal(store.canViewLimits({...owner,username:'changed'},name),true)
+  assert.equal(store.canViewLimits({...owner,id:'1000000000000000002'},name),false)
+  assert.equal(store.canViewLimits(owner,''),false)
+  store.close()
+  unlinkSync(file)
+  rmdirSync(dir)
+})
+
 test('unread timestamps survive a restart and are separate from expiring context records',()=>{
   let t=1000000000
   const dir=mkdtempSync(join(tmpdir(),'unread-')),file=join(dir,'test.sqlite')

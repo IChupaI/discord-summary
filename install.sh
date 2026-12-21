@@ -2,6 +2,14 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 [[ $EUID == 0 ]] || { echo 'Запустите sudo bash install.sh'; exit 1; }
+limits_user=''
+if (( $# )); then
+  if [[ $# != 2 || $1 != --limits-user || ! ${2-} =~ ^[a-z0-9._]{2,32}$ ]]; then
+    echo 'Укажите имя аккаунта Discord без @ после --limits-user'
+    exit 1
+  fi
+  limits_user=$2
+fi
 apt-get update
 apt-get install -y --no-install-recommends nodejs npm ca-certificates
 /usr/bin/node -e 'if(parseInt(process.versions.node)<18) process.exit(1)'
@@ -24,6 +32,13 @@ install -m 644 discord-summary.service /etc/systemd/system/
 cd "$app"
 npm ci --ignore-scripts --no-audit --no-fund
 node --test
+if [[ -n $limits_user ]]; then
+  if grep -q '^LIMITS_USERNAME=' "$cfg"; then
+    sed -i "s/^LIMITS_USERNAME=.*/LIMITS_USERNAME=$limits_user/" "$cfg"
+  else
+    printf '\nLIMITS_USERNAME=%s\n' "$limits_user" >> "$cfg"
+  fi
+fi
 systemctl daemon-reload
 systemctl enable discord-summary
 systemctl restart discord-summary

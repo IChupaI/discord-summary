@@ -5,6 +5,7 @@ import { Client, ApplicationCommandType, GatewayIntentBits as G, Events, Message
 import { accessible, collect, expandContext, period, hourWindow, maxHours, ask, publishBatches, deliver, cooldown } from './core.js'
 
 const zone=process.env.TIME_ZONE || 'Europe/Moscow'
+const limitsUser=process.env.LIMITS_USERNAME?.trim()
 period('24',zone)
 const client=new Client({intents:[G.Guilds,G.GuildMessages,G.MessageContent],
   allowedMentions:{parse:[],repliedUser:false}})
@@ -32,7 +33,7 @@ const runLimited=cooldown(30000)
 const commands=[
   {name:'summary',description:'Выбрать источник и период, затем опубликовать пересказ здесь'},
   {name:'unread',description:'Личная сводка с последнего запроса в выбранном канале'},
-  {name:'limits',description:'Показать в чате лимиты Groq и статистику бота за 24 часа'}
+  {name:'limits',description:'Личный отчёт о лимитах Groq и статистике бота для владельца'}
 ]
 const registering=new Set()
 async function register(guild) {
@@ -116,8 +117,10 @@ async function handle(i) {
   const slash=i.isChatInputCommand()
   if(slash) {
     if(!commands.some(c=>c.name===i.commandName)) return
+    if(i.commandName==='limits' && !state.canViewLimits(i.user,limitsUser))
+      return reply('У вас нет доступа к этой команде.')
     if(menuLimited(i.user.id+':'+i.commandName)) return reply('Подождите 10 секунд перед повтором команды.')
-    if(i.commandName==='limits') return i.reply({content:state.report()})
+    if(i.commandName==='limits') return reply(state.report())
   }
   let [action,id,value,visibility]=slash?['summary']:i.customId.split(':')
   if(action==='cancel') {
