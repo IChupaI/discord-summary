@@ -79,7 +79,8 @@ test('cooldown per user',()=>{
   assert.equal(limited('b'),false)
 })
 import {openStore} from './state.js'
-import {mkdtempSync,unlinkSync,rmdirSync} from 'node:fs'
+import {mkdtempSync,unlinkSync,rmdirSync,readFileSync,writeFileSync,statSync} from 'node:fs'
+import initSqlJs from 'sql.js'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 test('persistent cache, TTL, edits, deletion, rolling window and archive',async()=>{
@@ -105,9 +106,66 @@ test('persistent cache, TTL, edits, deletion, rolling window and archive',async(
   const first=await db.cached('date',['x'],run,true)
   time+=86400000
   assert.equal(await db.cached('date',['x'],run,true),first)
-  time+=29*86400000
+  time+=6*86400000-1
+  assert.equal(await db.cached('date',['x'],run,true),first)
+  time++
   assert.notEqual(await db.cached('date',['x'],run,true),first)
   db.close()
+  unlinkSync(file)
+  rmdirSync(dir)
+})
+test('upgrade shortens archived lifetimes once and preserves live entries',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'upgrade-'))
+  const file=join(dir,'test.sqlite')
+  const SQL=await initSqlJs(), legacy=new SQL.Database()
+  const day=86400000, time=100*day
+  legacy.run(`CREATE TABLE cache(k TEXT PRIMARY KEY,digest TEXT,n INTEGER,summary TEXT,expires INTEGER);
+    CREATE TABLE receipts(k TEXT PRIMARY KEY,value TEXT,expires INTEGER);`)
+  for(const [key,expiry] of [['old',time+22*day],['recent',time+24*day],['live',time+60000]]) {
+    legacy.run("INSERT INTO cache VALUES(?,'hash',1,'sample',?)",[key,expiry])
+    legacy.run("INSERT INTO receipts VALUES(?,'1',?)",['split:'+key,expiry])
+  }
+  writeFileSync(file,legacy.export())
+  legacy.close()
+  for(let i=0;i<2;i++) {
+    const store=openStore(file,()=>time)
+    store.close()
+    const disk=new SQL.Database(readFileSync(file))
+    for(const table of ['cache','receipts']) {
+      assert.deepEqual(disk.exec('SELECT expires FROM '+table+' ORDER BY expires')[0].values,
+        [[time+60000],[time+day]])
+    }
+    disk.close()
+  }
+  unlinkSync(file)
+  rmdirSync(dir)
+})
+test('idle cleanup reclaims disk space, reports file size and leaves newer summaries',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'cleanup-'))
+  const file=join(dir,'test.sqlite')
+  const day=86400000
+  let time=100*day,tick
+  const store=openStore(file,()=>time,(fn,interval)=>{
+    assert.equal(interval,600000)
+    tick=fn
+  })
+  await store.cached('first',['a'],async()=>'x'.repeat(100000),true)
+  store.remember('split:first','1',7*day)
+  store.remember('name','sample')
+  store.record(new Response(),100)
+  time+=day
+  await store.cached('second',['b'],async()=>'new',true)
+  const before=statSync(file).size
+  assert.ok(store.report().includes('База SQLite на диске — '+(before/1024).toLocaleString('ru-RU')+' КиБ'))
+  time+=6*day
+  tick()
+  assert.ok(statSync(file).size<before)
+  const SQL=await initSqlJs(), disk=new SQL.Database(readFileSync(file))
+  assert.deepEqual(disk.exec('SELECT summary FROM cache')[0].values,[['new']])
+  for(const table of ['receipts','events','quota'])
+    assert.equal(disk.exec('SELECT count(*) FROM '+table)[0].values[0][0],0)
+  disk.close()
+  store.close()
   unlinkSync(file)
   rmdirSync(dir)
 })

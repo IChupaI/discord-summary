@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto'
 import {countTokens} from 'gpt-tokenizer/encoding/o200k_base'
 import {setTimeout as delay} from 'node:timers/promises'
-import {state,model} from './state.js'
+import {state,model,cacheTTL} from './state.js'
 import { DateTime } from 'luxon'
 import LinkifyIt from 'linkify-it'
 import { PermissionsBitField as Permissions, ChannelType, escapeMarkdown } from 'discord.js'
@@ -425,7 +425,7 @@ export async function publishBatches({scope,rows,refs,ids=[],archive,generate=as
       const mid=Math.ceil(group.length/2)
       const smaller=group.length>1 ? [group.slice(0,mid),group.slice(mid)] :
         halves(group[0]).map(item=>[item])
-      if(split===true) store.remember(splitKey,'1',archive?30*86400000:1200000)
+      if(split===true) store.remember(splitKey,'1',cacheTTL(archive))
       groups.splice(i,1,...smaller)
       i--
       continue
