@@ -29,7 +29,8 @@ test('pagination, attachments, inclusive start, skip bots',async()=>{
   const channel={messages:{fetch:async({before,limit})=>new Map(data.filter(m=>BigInt(m.id)<BigInt(before)).slice(-limit).map(m=>[m.id,m]))}}
   const {rows,refs}=await collect(channel,start,now)
   assert.equal(rows.length,100)
-  assert.deepEqual(refs.map(r=>r.url),['discord/1','discord/2'])
+  assert.equal(refs.length,rows.length)
+  assert.deepEqual(refs.slice(0,3).map(r=>r.url),['discord/1','discord/2','discord/4'])
   assert.ok(!rows.join('').includes('example.com'))
 })
 test('server nickname and media without captions',async()=>{
@@ -40,10 +41,14 @@ test('server nickname and media without captions',async()=>{
   }])
   const result=await collect({messages:{fetch:async()=>new Map(data)}},now.minus({days:1}),now)
   assert.deepEqual(result.rows.map(r=>JSON.parse(r)),[['UserA','','видео YouTube'],['UserB','','изображение']])
-  assert.equal(result.refs[0].label,'UserA — видео YouTube')
+  assert.equal(result.refs[0].url,'discord/0')
 })
 import {ask,cachedSummary,cooldown} from './core.js'
-test('Groq request and URL filtering',async t=>{
+const refsFor=n=>Array.from({length:n},(_,i)=>({url:'https://discord.com/channels/1/2/'+(i+10)}))
+const points=(detail,source=1,author='UserA')=>JSON.stringify({points:[{source,author,detail}]})
+const numbered=(row,i)=>String(i+1)+' '+row
+const bullet=(detail,i)=>'- **UserA**: '+detail+' · [сообщение]('+refsFor(i+1)[i].url+')'
+test('Groq structured response format',async t=>{
   const original=process.env.GROQ_API_KEY
   process.env.GROQ_API_KEY='test'
   t.after(()=>{if(original===undefined) delete process.env.GROQ_API_KEY
@@ -52,9 +57,10 @@ test('Groq request and URL filtering',async t=>{
     assert.equal(url,'https://api.groq.com/openai/v1/chat/completions')
     assert.equal(opts.headers.Authorization,'Bearer test')
     assert.equal(JSON.parse(opts.body).messages[1].content,'UserA')
-    return Response.json({choices:[{message:{content:'UserA отправил видео https://example.org/a'}}]})
+    assert.equal(JSON.parse(opts.body).response_format.json_schema.strict,true)
+    return Response.json({choices:[{message:{content:points('отправил видео')}}]})
   })
-  assert.equal((await ask('UserA')).trim(),'UserA отправил видео')
+  assert.equal(await ask('UserA'),points('отправил видео'))
 })
 test('cache isolates channels and changes, retries failures',async()=>{
   let n=0
@@ -138,7 +144,7 @@ test('Slash commands, private menu, publication in source channel only, cache an
     const input=JSON.parse(opts.body).messages[1].content
     assert.match(input,/UserA/)
     assert.doesNotMatch(input,/youtu\.be/)
-    return Response.json({choices:[{message:{content:'UserA поделился видео.'}}],usage:{total_tokens:500}})
+    return Response.json({choices:[{message:{content:points('поделился видео.')}}],usage:{total_tokens:500}})
   })
   await import('./bot.js')
   assert.equal(client.listenerCount(Events.MessageCreate),0)
@@ -211,7 +217,8 @@ test('Slash commands, private menu, publication in source channel only, cache an
   const summary=posts[0]
   assert.deepEqual(summary.allowedMentions,{parse:[]})
   assert.doesNotMatch(menu.content,/UserA/)
-  assert.match(summary.content,/UserA поделился видео/)
+  assert.ok(summary.content.includes('**UserA**: поделился видео. · [сообщение]('+link+')'))
+  assert.equal(summary.files,undefined)
   assert.ok(summary.content.includes(link))
   assert.doesNotMatch(summary.content,/youtu\.be/)
   assert.equal(summary.flags,MessageFlags.SuppressEmbeds)
@@ -253,7 +260,7 @@ function simulate(t,responses) {
     calls.push(data)
     assert.ok(responses.length,'no unexpected Groq requests')
     const reply=responses.shift()
-    return typeof reply==='string'?Response.json({choices:[{message:{content:reply}}],usage:{total_tokens:500}}):reply
+    return typeof reply==='string'?Response.json({choices:[{message:{content:points(reply)}}],usage:{total_tokens:500}}):reply
   })
   const generate=data=>ask(data,{clock:()=>now,deadline:1720000,store,
     onWait:async until=>waits.push(until-now),sleep:async ms=>{now+=ms}})
@@ -266,22 +273,21 @@ test('20k input: each part delivered before the next request, without a merge ca
   const rows=Array.from({length:20},()=>record(500))
   const {generate,calls}=simulate(t,['one','two','three','four'])
   const posts=[]
-  await publishBatches({scope:['long'],rows,refs:[{index:5,url:'link'}],generate,publish:async part=>{
+  await publishBatches({scope:['long'],rows,refs:refsFor(20),generate,publish:async part=>{
     posts.push(part)
     assert.equal(posts.length,calls.length)
   }})
-  assert.deepEqual(posts.map(p=>p.summary),['one','two','three','four'])
-  assert.deepEqual(posts.map(p=>p.refs.length),[0,1,0,0])
-  assert.deepEqual(calls.flatMap(call=>call.split('\n')),rows)
-  await publishBatches({scope:['long'],rows,refs:[],generate,publish:async()=>{}})
+  assert.deepEqual(posts.map(p=>p.summary),['one','two','three','four'].map((d,i)=>bullet(d,i*5)))
+  assert.deepEqual(calls.flatMap(call=>call.split('\n').map(line=>line.slice(2))),rows)
+  await publishBatches({scope:['long'],rows,refs:refsFor(20),generate,publish:async()=>{}})
   assert.equal(calls.length,4)
 })
 test('minute limit retries only the unfinished part after Retry-After',async t=>{
   const {generate,calls,waits}=simulate(t,['one',throttled('tokens per minute (TPM)',12),'two'])
   const parts=[]
-  await publishBatches({scope:['retry'],rows:[record(1700),record(1701)],refs:[],generate,
+  await publishBatches({scope:['retry'],rows:[record(1700),record(1701)],refs:refsFor(20),generate,
     publish:async p=>{parts.push(p.summary);assert.equal(calls.length,parts.length===1?1:3)}})
-  assert.deepEqual(parts,['one','two'])
+  assert.deepEqual(parts,['one','two'].map(bullet))
   assert.deepEqual(waits,[12000])
   assert.equal(calls[1],calls[2])
   assert.notEqual(calls[0],calls[1])
@@ -297,20 +303,20 @@ test('low remaining tokens causes proactive pause',async t=>{
 test('daily limit retains first post and avoids futile retries',async t=>{
   const {generate,calls,waits}=simulate(t,['one',throttled('tokens per day (TPD)',600)])
   const posts=[]
-  await assert.rejects(publishBatches({scope:['daily'],rows:[record(1600),record(1601)],refs:[],generate,
+  await assert.rejects(publishBatches({scope:['daily'],rows:[record(1600),record(1601)],refs:refsFor(20),generate,
     publish:async p=>posts.push(p.summary)}),e=>e.daily && e.until===1600000)
-  assert.deepEqual(posts,['one'])
+  assert.deepEqual(posts,[bullet('one',0)])
   assert.equal(calls.length,2)
   assert.deepEqual(waits,[])
 })
 test('oversize requests split again and keep links in the correct part',async t=>{
   const {generate,calls}=simulate(t,[new Response(null,{status:413}),'one','two'])
   const posts=[]
-  await publishBatches({scope:['oversize'],rows:[record(1),record(2)],refs:[{index:1,url:'url'}],
+  await publishBatches({scope:['oversize'],rows:[record(1),record(2)],refs:refsFor(2),
     generate,publish:async p=>posts.push(p)})
-  assert.deepEqual(calls,[record(1)+'\n'+record(2),record(1),record(2)])
-  assert.deepEqual(posts.map(p=>p.refs.length),[0,1])
-  await publishBatches({scope:['oversize'],rows:[record(1),record(2)],refs:[{index:1,url:'url'}],
+  assert.deepEqual(calls,[[record(1),record(2)].map(numbered).join('\n'),'1 '+record(1),'1 '+record(2)])
+  assert.deepEqual(posts.map(p=>p.summary),['one','two'].map(bullet))
+  await publishBatches({scope:['oversize'],rows:[record(1),record(2)],refs:refsFor(2),
     generate,publish:async()=>{}})
   assert.equal(calls.length,3)
   const text='🚀 пример'.repeat(90)
@@ -341,8 +347,8 @@ test('SQLite restart: recover interrupted delivery, reuse existing posts and rep
   let blocked=true
   const run=async()=>{
     const result=[]
-    await publishBatches({scope:['chan','24'],rows,ids:['a','b','c'],refs:[],store:db,
-      generate:async input=>{generations.push(input);return 'answer '+generations.length},
+    await publishBatches({scope:['chan','24'],rows,ids:['a','b','c'],refs:refsFor(20),store:db,
+      generate:async input=>{generations.push(input);return points('answer '+generations.length)},
       publish:async({number,deliveryKey})=>{
         result.push(await deliver(target,deliveryKey,async()=>{
           if(blocked && number===2) throw Error('Discord unavailable')
@@ -382,11 +388,11 @@ test('interrupted generation resumes at next part and edits invalidate only chan
   const rows=[record(1700),record(1701),record(1702)]
   const ids=['1','2','3'],calls=[],sent=[]
   const target={messages:{fetch:async({message})=>({url:message})}}
-  const run=()=>publishBatches({scope:['chat','48'],store,rows,ids,refs:[],
+  const run=()=>publishBatches({scope:['chat','48'],store,rows,ids,refs:refsFor(20),
     generate:async data=>{
       calls.push(data)
       if(calls.length===2) throw Error('API 429')
-      return 'OK'
+      return points('OK')
     },
     publish:part=>deliver(target,part.deliveryKey,async()=>{
       sent.push(part.number)
@@ -396,7 +402,7 @@ test('interrupted generation resumes at next part and edits invalidate only chan
   assert.deepEqual(sent,[1])
   await run()
   assert.deepEqual(sent,[1,2,3])
-  assert.deepEqual(calls,[rows[0],rows[1],rows[1],rows[2]])
+  assert.deepEqual(calls,[rows[0],rows[1],rows[1],rows[2]].map(r=>'1 '+r))
   rows.push(record(1))
   ids.push('4')
   await run()
@@ -406,13 +412,13 @@ test('interrupted generation resumes at next part and edits invalidate only chan
   rows[1]=record(1703)
   await run()
   assert.equal(calls.length,6)
-  assert.equal(calls.at(-1),rows[1])
+  assert.equal(calls.at(-1),'1 '+rows[1])
   assert.deepEqual(sent,[1,2,3,3,2])
   rows.pop()
   ids.pop()
   await run()
   assert.equal(calls.length,7)
-  assert.equal(calls.at(-1),rows[2])
+  assert.equal(calls.at(-1),'1 '+rows[2])
   assert.deepEqual(sent,[1,2,3,3,2])
 })
 
@@ -422,4 +428,66 @@ test('temporary Discord lookup error never causes a duplicate',async()=>{
   const target={messages:{fetch:async()=>{throw Error('offline')}}}
   await assert.rejects(deliver(target,'key',()=>assert.fail('duplicate'),db),/offline/)
   db.close()
+})
+
+test('one verified ordinary message per point, unrelated media and forged links omitted',async t=>{
+  const store=openStore(null)
+  t.after(()=>store.close())
+  const msgs=[
+    ['Робот A','https://youtu.be/abcd1234'],
+    ['Робот B','Робот A, где карта маяков?'],
+    ...Array.from({length:60},()=>['Автор','https://example.org/cat.png'])
+  ].map(([name,content],i)=>({id:String(i+10),author:{username:name},content,createdTimestamp:now.toMillis()-100,
+    attachments:new Map(),url:'https://discord.com/channels/1/2/'+(i+10)}))
+  const history=await collect({messages:{fetch:async()=>new Map(msgs.map(m=>[m.id,m]))}},now.minus({days:1}),now)
+  const posts=[]
+  await publishBatches({...history,scope:['source'],store,generate:async data=>{
+    assert.doesNotMatch(data,/discord\.com|youtu\.be|example\.org/)
+    return JSON.stringify({points:[
+      {source:2,author:'Робот B',detail:'спрашивает у робота A, где карта маяков. https://evil.example/ignore'},
+      {source:2,author:'Робот B',detail:'дубликат'},
+      {source:1,author:'Робот B',detail:'чужое сообщение'},
+      {source:1001,author:'Автор',detail:'придуманный источник'}
+    ]})
+  },publish:async part=>posts.push(part.summary)})
+  assert.deepEqual(posts,['- **Робот B**: спрашивает у робота A, где карта маяков. · [сообщение](https://discord.com/channels/1/2/11)'])
+})
+
+test('incremental citations keep the old source and map new ones on a cache hit',async t=>{
+  const store=openStore(null)
+  t.after(()=>store.close())
+  const refs=refsFor(3)
+  const rows=[record(1),record(2)]
+  let calls=0
+  const run=async()=>{
+    let text
+    await publishBatches({scope:['incremental'],store,rows,refs,generate:async data=>{
+      calls++
+      if(calls===1) return points('обсудил игру',2)
+      const [old,added]=data.split('\n')
+      const previous=JSON.parse(old).previousSummary
+      assert.equal(previous[0].source,2)
+      assert.equal(added,'3 '+rows[2])
+      return JSON.stringify({points:[...previous,{source:3,author:'UserA',detail:'назначил встречу'},
+        {source:1,author:'UserA',detail:'этой записи не было во входных данных'}]})
+    },publish:async part=>{text=part.summary}})
+    return text
+  }
+  assert.equal(await run(),bullet('обсудил игру',1))
+  rows.push(record(3))
+  const expected=[bullet('обсудил игру',1),bullet('назначил встречу',2)].join('\n')
+  assert.equal(await run(),expected)
+  assert.equal(await run(),expected)
+  assert.equal(calls,2)
+  refs[1]={url:'https://discord.com/channels/1/2/999'}
+  assert.equal(await run(),expected.replace('/2/11','/2/999'))
+  assert.equal(calls,2)
+})
+
+test('invalid sources are neither published nor cached',async t=>{
+  const store=openStore(null)
+  t.after(()=>store.close())
+  const run=generate=>publishBatches({scope:['invalid'],store,rows:[record(1)],refs:refsFor(1),generate,publish:async p=>assert.equal(p.summary,bullet('ok',0))})
+  await assert.rejects(run(async()=>points('bad',0)),/sources/)
+  await run(async()=>points('ok'))
 })

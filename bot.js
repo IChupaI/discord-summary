@@ -1,5 +1,5 @@
 import {state} from './state.js'
-import { Client, ApplicationCommandType, GatewayIntentBits as G, Events, MessageFlags, PermissionFlagsBits as P, AttachmentBuilder } from 'discord.js'
+import { Client, ApplicationCommandType, GatewayIntentBits as G, Events, MessageFlags, PermissionFlagsBits as P } from 'discord.js'
 import { accessible, collect, period, ask, publishBatches, deliver, cooldown } from './core.js'
 
 const zone=process.env.TIME_ZONE || 'Europe/Moscow'
@@ -12,22 +12,8 @@ const privateFlags=MessageFlags.Ephemeral
 const active=new Set()
 const publishing=new Set()
 
-function formatPart(header,summary,refs) {
-  let content=header+'\n'+summary
-  const files=[]
-  if(refs.length) {
-    content+='\n\n**Сообщения со ссылками и вложениями ('+refs.length+')**'
-    const list=refs.map(({label,url})=>label+' · <'+url+'>').join('\n')
-    if(content.length+list.length<1999) content+='\n'+list
-    else {
-      content+='\nПолный список в файле.'
-      files.push(new AttachmentBuilder(Buffer.from(refs.map(({label,url})=>label+' '+url).join('\r\n')),{name:'discord-links.txt'}))
-    }
-  }
-  return {content,files,flags:MessageFlags.SuppressEmbeds,allowedMentions:{parse:[]}}
-}
-
 function failure(e) {
+  if(e.message==='sources') return 'Не удалось подтвердить источники сводки. Повторите команду.'
   if(e.notice) return e.notice
   if(e.code===50013 || e.code===50001) return 'Нет доступа к каналу. Проверьте права бота.'
   if(e.message==='API 429') {
@@ -136,7 +122,7 @@ async function handle(i) {
     const channel=await check()
     if(!channel) return i.editReply(denied)
     const {rows,refs,ids}=await collect(channel,...range)
-    if(!rows.length && !refs.length) return i.editReply('За этот период сообщений участников нет.')
+    if(!rows.length) return i.editReply('За этот период сообщений участников нет.')
     const archive=!value && range[1].equals(range[0].plus({days:1}))
     const header='**<#'+id+'>** · '+range.map(d=>d.toFormat('dd.MM.yyyy HH:mm')).join(' — ')+' ('+zone+')'
     const progress=async until=>{
@@ -145,16 +131,13 @@ async function handle(i) {
     }
     await publishBatches({scope,rows,refs,ids,archive,
       generate:data=>ask(data,{deadline,onWait:progress}),
-      publish:async({summary,refs,number,total,deliveryKey})=>{
+      publish:async({summary,number,total,deliveryKey})=>{
         const target=await check()
         if(!target) throw Object.assign(Error('access'),{notice:denied})
         const suffix=total===1?'':' · Часть '+number
-        const result=await deliver(target,deliveryKey,async()=>{
-          const payload=formatPart(header+suffix,summary,refs)
-          if(payload.files.length && !target.permissionsFor(i.guild.members.me)?.has(P.AttachFiles))
-            throw Object.assign(Error('files'),{notice:'Боту нужно право «Прикреплять файлы» для списка ссылок.'})
-          return target.send(payload)
-        })
+        const result=await deliver(target,deliveryKey,()=>target.send({
+          content:header+suffix+'\n'+summary,flags:MessageFlags.SuppressEmbeds,allowedMentions:{parse:[]}
+        }))
         posted.push(result)
       }
     })
