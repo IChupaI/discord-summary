@@ -14,7 +14,7 @@ export function clean(text) {
   return text
 }
 
-export const maxHours=48
+export const maxHours=24
 function rollingHours(value) {
   const hours=Number(value)
   return /^\d{1,2}$/.test(value) && hours>=1 && hours<=maxHours ? hours : 0

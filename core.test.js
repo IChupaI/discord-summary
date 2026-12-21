@@ -3,23 +3,21 @@ import assert from 'node:assert/strict'
 import {DateTime} from 'luxon'
 import {period,hourWindow,collect,accessible,batches,publishBatches,deliver,clean} from './core.js'
 const now=DateTime.fromISO('2026-04-04T12:00Z')
-test('24/48 hours',()=>{
-  for(const n of [24,48]){
-    const [a,b]=period(String(n),'Europe/Moscow',now)
-    assert.equal(b.diff(a,'hours').hours,n)
-  }
+test('24 hour preset and expired two-day preset',()=>{
+  const [a,b]=period('24','Europe/Moscow',now)
+  assert.equal(b.diff(a,'hours').hours,24)
+  assert.throws(()=>period('48','Europe/Moscow',now))
 })
 test('custom hours keep exact elapsed time across midnight and the DST transition',()=>{
   const end=DateTime.fromISO('2026-03-29T01:10:35.123Z')
-  for(const n of [1,2,3,12,24,25,48]) {
+  for(let n=1;n<=24;n++) {
     const [a,b]=period(hourWindow(String(n)),'Europe/Berlin',end)
     assert.equal(b.toMillis(),end.toMillis())
     assert.equal(a.toMillis(),end.toMillis()-n*3600000)
   }
   assert.equal(hourWindow(' 03 '),'3')
   assert.equal(hourWindow('24'),'24')
-  assert.equal(hourWindow('48'),'48')
-  for(const input of ['','0','-1','1.5','2e2','0x10','3 ч','49','99999'])
+  for(const input of ['','0','-1','1.5','2e2','0x10','3 ч','25','48','99999'])
     assert.throws(()=>hourWindow(input),/hours/)
 })
 test('date and DST',()=>{
@@ -243,9 +241,13 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   assert.match((await press('hereMinutes:2')).content,/устарело/)
   assert.match((await press('here:2:minutes',member,'9',{minutes:'3'})).content,/устарело/)
   const submit=(hours,id)=>press(modal.custom_id,{id},'9',{hours})
-  const invalid=await submit('0','12')
-  assert.equal(invalid.flags,MessageFlags.Ephemeral)
-  assert.match(invalid.content,/от 1 до 48/)
+  assert.match(modal.components[0].components[0].label,/от 1 до 24/)
+  assert.match((await press('here:2:48')).content,/устарело/)
+  for(const hours of ['0','25','48']) {
+    const invalid=await submit(hours,'12')
+    assert.equal(invalid.flags,MessageFlags.Ephemeral)
+    assert.match(invalid.content,/от 1 до 24/)
+  }
   assert.equal(requests,0)
   assert.match((await press('publish:2:24')).content,/устарело/)
   assert.match((await press('run:2:24')).content,/устарело/)
@@ -304,7 +306,7 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   assert.match(await submit('1','15'),/сообщений участников нет/)
   assert.equal(requests,2)
   channel.messages.fetch=async()=>new Map(['3','4','5','6','7','8'].map(id=>[id,{...entry,id,content:' Тест'.repeat(500)}]))
-  const partial=await submit('48','10')
+  const partial=await submit('12','10')
   assert.equal(posts.length,3)
   assert.match(posts[2].content,/Часть 1/)
   assert.match(partial.content,/Опубликовано частей — 1/)
@@ -451,7 +453,7 @@ test('interrupted generation resumes at next part and edits invalidate only chan
   const rows=[record(1700),record(1701),record(1702)]
   const ids=['1','2','3'],calls=[],sent=[]
   const target={messages:{fetch:async({message})=>({url:message})}}
-  const run=()=>publishBatches({scope:['chat','48'],store,rows,ids,refs:refsFor(20),
+  const run=()=>publishBatches({scope:['chat','12'],store,rows,ids,refs:refsFor(20),
     generate:async data=>{
       calls.push(data)
       if(calls.length===2) throw Error('API 429')

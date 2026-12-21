@@ -97,7 +97,9 @@ async function handle(i) {
       button('hereDate:'+channel,'Своя дата'),
       button('hereHours:'+channel,'Последние N часов'))]})
   }
-  if(['open','date','run','publish','publishDate','hereMinutes'].includes(action) || (action==='here' && value==='minutes')) return reply('Меню устарело. Используйте /summary.')
+  if(['open','date','run','publish','publishDate','hereMinutes'].includes(action) ||
+    (action==='here' && value && !['24','hours'].includes(value)))
+    return reply('Меню устарело. Используйте /summary.')
   if(action==='hereDate') return i.showModal({title:'Календарный день',custom_id:'here:'+id,
     components:[row({type:4,style:1,custom_id:'day',label:'Дата в формате ДД.ММ.ГГГГ',placeholder:'15.04.2026',required:true})]})
   if(action==='hereHours') return i.showModal({title:'Сводка за последние N часов',custom_id:'here:'+id+':hours',
