@@ -132,7 +132,7 @@ async function handle(i) {
     const archive=!value && range[1].equals(range[0].plus({days:1}))
     const header='**Сводка из <#'+id+'>** · '+range.map(d=>d.toFormat('dd.MM.yyyy HH:mm')).join(' — ')+' ('+zone+')'
     const progress=async until=>{
-      const text='Готово частей — '+posted.length+'. Жду доступную квоту Groq. Продолжу автоматически <t:'+Math.ceil(until/1000)+':R>.'
+      const text='Жду доступную квоту Groq. Продолжу автоматически <t:'+Math.ceil(until/1000)+':R>.'
       await i.editReply(text).catch(()=>{})
     }
     await publishBatches({scope,rows,refs,ids,archive,
@@ -140,10 +140,10 @@ async function handle(i) {
         requested=true
         return ask(data,{deadline,onWait:progress})
       },
-      publish:async({entries,number,multipart})=>{
+      publish:async({entries,partial})=>{
         const {target}=await check()
         const results=await deliver(target,entries,(text,added)=>{
-          const suffix=(added?' · Дополнение':'')+(multipart?' · Часть '+number:'')
+          const suffix=(added?' · Дополнение':'')+(partial?' · Неполная сводка':'')
           return target.send({content:header+suffix+'\n'+text,
             flags:MessageFlags.SuppressEmbeds,allowedMentions:{parse:[]}})
         })
@@ -152,6 +152,7 @@ async function handle(i) {
         }
       }
     })
+    if(!posted.length) return i.editReply('За этот период не нашлось содержательных обсуждений для сводки.')
     const reused=posted.filter(p=>p.reused).length
     const label=reused===posted.length?'Сводка уже есть в канале.':
       posted.length===1?'Сводка опубликована.':'Всего частей — '+posted.length+', новых — '+(posted.length-reused)+'.'
