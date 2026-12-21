@@ -57,7 +57,9 @@ test('Groq structured response format',async t=>{
     assert.equal(url,'https://api.groq.com/openai/v1/chat/completions')
     assert.equal(opts.headers.Authorization,'Bearer test')
     assert.equal(JSON.parse(opts.body).messages[1].content,'UserA')
-    assert.equal(JSON.parse(opts.body).response_format.json_schema.strict,true)
+    const format=JSON.parse(opts.body).response_format.json_schema
+    assert.equal(format.strict,true)
+    assert.deepEqual(Object.keys(format.schema.properties.points.items.properties),['source','author','detail'])
     return Response.json({choices:[{message:{content:points('отправил видео')}}]})
   })
   assert.equal(await ask('UserA'),points('отправил видео'))
@@ -768,7 +770,8 @@ test('Discord reply context is restricted to this channel and selected period',a
     return output
   }
   const output=await run(history)
-  assert.equal(output.split('**Запуск маяка**').length,2)
+  assert.equal(output.split('\n').length,2)
+  assert.doesNotMatch(output,/Запуск маяка/)
   assert.match(output,/Robot2.*\/2\)\n- .*Robot3.*полдень.*\/3\)/)
   assert.equal(await run(await read()),output)
   assert.equal(calls,1)
@@ -803,7 +806,28 @@ test('short replies at batch boundaries get background but no extra citations or
   assert.doesNotMatch(calls.at(-1),/nearby|маяк/)
 })
 
-test('incremental update recovers question omitted from previous summary and keeps its topic on delivery',async t=>{
+test('legacy cached topics are omitted on replay and when extending a summary',async t=>{
+  const store=openStore(null)
+  t.after(()=>store.close())
+  const refs=refsFor(2)
+  const rows=['Проверил лампу','Включил маяк'].map(text=>JSON.stringify(['UserA',text,'']))
+  const old={source:1,author:'UserA',topic:'Запуск маяка',detail:'проверил лампу.'}
+  await store.cached(['context-v1','legacy',0,0],['1 '+rows[0]],async()=>JSON.stringify([old]),
+    false,[[undefined,'UserA','Проверил лампу','',undefined]])
+  const posts=[]
+  const run=(n,generate)=>publishBatches({scope:['legacy'],rows:rows.slice(0,n),refs,store,generate,
+    publish:async part=>posts.push(part.summary)})
+  await run(1,()=>assert.fail('expected a cache hit'))
+  await run(2,async data=>{
+    assert.match(data,/previousSummary/)
+    assert.doesNotMatch(data,/topic|Запуск маяка/)
+    return JSON.stringify({points:[old,{source:2,author:'UserA',detail:'включил маяк.'}]})
+  })
+  const first=bullet(old.detail,0)
+  assert.deepEqual(posts,[first,first+'\n'+bullet('включил маяк.',1)])
+})
+
+test('incremental update recovers the omitted question and sends only bullets',async t=>{
   const store=openStore(null)
   t.after(()=>store.close())
   const refs=refsFor(3).map((r,i)=>({...r,time:now.toMillis()+i*1000}))
@@ -813,8 +837,8 @@ test('incremental update recovers question omitted from previous summary and kee
   async function run(n) {
     await publishBatches({scope:['update'],rows:rows.slice(0,n),refs,store,generate:async data=>{
       calls.push(data)
-      const points=[{source:1,author:'UserA',topic:'Запуск маяка',detail:'проверил лампу.'}]
-      if(n===3) points.push({source:3,author:'UserA',topic:'Запуск маяка',detail:'согласился включить маяк во вторник при тумане.'})
+      const points=[{source:1,author:'UserA',detail:'проверил лампу.'}]
+      if(n===3) points.push({source:3,author:'UserA',detail:'согласился включить маяк во вторник при тумане.'})
       return JSON.stringify({points})
     },publish:async part=>deliver(target,part.entries,async text=>{
       sent.push(text)
@@ -828,7 +852,8 @@ test('incremental update recovers question omitted from previous summary and kee
   assert.match(calls[1],/previousSummary/)
   assert.match(calls[1],/nearby.*Во вторник включаем маяк/)
   assert.equal(sent.length,2)
-  assert.match(sent[1],/^\*\*Запуск маяка\*\*\n/)
+  assert.equal(sent[0],bullet('проверил лампу.',0))
+  assert.equal(sent[1],bullet('согласился включить маяк во вторник при тумане.',2))
   assert.ok(sent[1].includes(refs[2].url))
   assert.ok(!sent[1].includes(refs[0].url))
 })
