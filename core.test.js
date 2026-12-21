@@ -125,7 +125,7 @@ test('actual quota headers, local usage, retry time and expiry',()=>{
 })
 
 import {Client, Events, MessageFlags} from 'discord.js'
-test('Discord menu, private response, links, cache and !limits without external connections',async t=>{
+test('Private menu, publication in source channel only, cache and !limits',async t=>{
   let client,requests=0
   const original={DISCORD_TOKEN:process.env.DISCORD_TOKEN,GROQ_API_KEY:process.env.GROQ_API_KEY}
   for(const name of Object.keys(original)) process.env[name]='offline'
@@ -149,9 +149,14 @@ test('Discord menu, private response, links, cache and !limits without external 
   const click=client.listeners(Events.InteractionCreate).at(-1)
   const link='https://discord.com/channels/1/2/3'
   const entry={id:'3',createdTimestamp:Date.now()-10000,content:'https://youtu.be/abcd1234',author:{username:'UserA'},url:link,attachments:new Map()}
-  const channel={id:'2',type:0,name:'chat',permissionsFor:()=>({has:()=>true}),messages:{fetch:async()=>new Map([['3',entry]])}}
+  const posts=[]
+  const channel={id:'2',type:0,name:'chat',
+    send:async payload=>{posts.push(payload);return {url:'https://discord.com/channels/1/2/7'}},
+    permissionsFor:actor=>({has:p=>Array.isArray(p) || actor.id!=='7'}),messages:{fetch:async()=>new Map([['3',entry]])}}
   const member={id:'4'}
-  const guild={channels:{cache:new Map([['2',channel]]),fetch:async()=>channel},members:{me:{},fetch:async()=>member}}
+  const readOnly={...channel,id:'8',permissionsFor:()=>({has:p=>Array.isArray(p)})}
+  const cache=new Map([['2',channel],['8',readOnly]])
+  const guild={channels:{cache,fetch:async id=>cache.get(id)},members:{me:{},fetch:async({user})=>({id:user})}}
   let sent
   const cmd=content=>message({content,guild,author:member,channel:{send:async body=>{sent=body}}})
   await cmd('!summary')
@@ -160,7 +165,7 @@ test('Discord menu, private response, links, cache and !limits without external 
     const flags=[]
     let answer
     const respond=async body=>{answer=body}
-    await click({customId,user,guild,member,values:['2'],inCachedGuild:()=>true,
+    await click({customId,user,guild,member,channelId:'9',values:['2'],inCachedGuild:()=>true,
       isButton:()=>customId!=='select',isStringSelectMenu:()=>customId==='select',
       reply:respond,editReply:respond,update:respond,showModal:respond,
       deferReply:async body=>{flags.push(body.flags)}})
@@ -170,15 +175,34 @@ test('Discord menu, private response, links, cache and !limits without external 
   assert.equal((await press(first,{id:'6'})).flags,MessageFlags.Ephemeral)
   const menu=await press(first)
   const select=menu.components[0].components[0]
-  assert.equal(select.options[0].value,'2')
+  assert.deepEqual(select.options.map(o=>o.value),['2'])
   const buttons=(await press(select.custom_id)).components[0].components
-  assert.equal((await press(buttons[2].custom_id)).custom_id,'run:2')
-  const summary=await press(buttons[0].custom_id)
+  assert.equal((await press(buttons[2].custom_id)).custom_id,'publish:2')
+  assert.match((await press('run:2:24')).content,/устарело/)
+  assert.match((await press('date:2')).content,/устарело/)
+  const confirmation=await press(buttons[0].custom_id)
+  assert.match(confirmation.content,/discord\.com\/channels\/1\/2\/7/)
+  assert.doesNotMatch(confirmation.content,/UserA/)
+  assert.equal(posts.length,1)
+  const summary=posts[0]
+  assert.deepEqual(summary.allowedMentions,{parse:[]})
+  assert.doesNotMatch(sent.content,/UserA/)
   assert.match(summary.content,/UserA поделился видео/)
   assert.ok(summary.content.includes(link))
   assert.doesNotMatch(summary.content,/youtu\.be/)
   assert.equal(summary.flags,MessageFlags.SuppressEmbeds)
   await press(buttons[0].custom_id,{id:'5'})
+  assert.equal(posts.length,2)
+  assert.equal(posts[1].content.includes(link),true)
+  const blocked=await press('publish:8:24',{id:'6'})
+  assert.match(blocked,/Публикация отменена/)
+  const fetchHistory=channel.messages.fetch
+  let revoked=false
+  channel.messages.fetch=async()=>{revoked=true;return fetchHistory()}
+  guild.members.fetch=async()=>({id:revoked?'7':'5'})
+  assert.match(await press(buttons[0].custom_id,{id:'7'}),/Публикация отменена/)
+  assert.ok(revoked)
+  assert.equal(posts.length,2)
   await cmd('!limits')
   assert.match(sent.content,/из кеша/)
   assert.equal(requests,1)
