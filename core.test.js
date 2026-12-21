@@ -57,9 +57,7 @@ test('Groq structured response format',async t=>{
     assert.equal(url,'https://api.groq.com/openai/v1/chat/completions')
     assert.equal(opts.headers.Authorization,'Bearer test')
     assert.equal(JSON.parse(opts.body).messages[1].content,'UserA')
-    const format=JSON.parse(opts.body).response_format.json_schema
-    assert.equal(format.strict,true)
-    assert.deepEqual(Object.keys(format.schema.properties.points.items.properties),['source','author','detail','importance'])
+    assert.equal(JSON.parse(opts.body).response_format.json_schema.strict,true)
     return Response.json({choices:[{message:{content:points('отправил видео')}}]})
   })
   assert.equal(await ask('UserA'),points('отправил видео'))
@@ -81,8 +79,7 @@ test('cooldown per user',()=>{
   assert.equal(limited('b'),false)
 })
 import {openStore} from './state.js'
-import {mkdtempSync,unlinkSync,rmdirSync,readFileSync,writeFileSync,statSync} from 'node:fs'
-import initSqlJs from 'sql.js'
+import {mkdtempSync,unlinkSync,rmdirSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 test('persistent cache, TTL, edits, deletion, rolling window and archive',async()=>{
@@ -108,66 +105,9 @@ test('persistent cache, TTL, edits, deletion, rolling window and archive',async(
   const first=await db.cached('date',['x'],run,true)
   time+=86400000
   assert.equal(await db.cached('date',['x'],run,true),first)
-  time+=6*86400000-1
-  assert.equal(await db.cached('date',['x'],run,true),first)
-  time++
+  time+=29*86400000
   assert.notEqual(await db.cached('date',['x'],run,true),first)
   db.close()
-  unlinkSync(file)
-  rmdirSync(dir)
-})
-test('upgrade shortens archived lifetimes once and preserves live entries',async()=>{
-  const dir=mkdtempSync(join(tmpdir(),'upgrade-'))
-  const file=join(dir,'test.sqlite')
-  const SQL=await initSqlJs(), legacy=new SQL.Database()
-  const day=86400000, time=100*day
-  legacy.run(`CREATE TABLE cache(k TEXT PRIMARY KEY,digest TEXT,n INTEGER,summary TEXT,expires INTEGER);
-    CREATE TABLE receipts(k TEXT PRIMARY KEY,value TEXT,expires INTEGER);`)
-  for(const [key,expiry] of [['old',time+22*day],['recent',time+24*day],['live',time+60000]]) {
-    legacy.run("INSERT INTO cache VALUES(?,'hash',1,'sample',?)",[key,expiry])
-    legacy.run("INSERT INTO receipts VALUES(?,'1',?)",['split:'+key,expiry])
-  }
-  writeFileSync(file,legacy.export())
-  legacy.close()
-  for(let i=0;i<2;i++) {
-    const store=openStore(file,()=>time)
-    store.close()
-    const disk=new SQL.Database(readFileSync(file))
-    for(const table of ['cache','receipts']) {
-      assert.deepEqual(disk.exec('SELECT expires FROM '+table+' ORDER BY expires')[0].values,
-        [[time+60000],[time+day]])
-    }
-    disk.close()
-  }
-  unlinkSync(file)
-  rmdirSync(dir)
-})
-test('idle cleanup reclaims disk space, reports file size and leaves newer summaries',async()=>{
-  const dir=mkdtempSync(join(tmpdir(),'cleanup-'))
-  const file=join(dir,'test.sqlite')
-  const day=86400000
-  let time=100*day,tick
-  const store=openStore(file,()=>time,(fn,interval)=>{
-    assert.equal(interval,600000)
-    tick=fn
-  })
-  await store.cached('first',['a'],async()=>'x'.repeat(100000),true)
-  store.remember('split:first','1',7*day)
-  store.remember('name','sample')
-  store.record(new Response(),100)
-  time+=day
-  await store.cached('second',['b'],async()=>'new',true)
-  const before=statSync(file).size
-  assert.ok(store.report().includes('База SQLite на диске — '+(before/1024).toLocaleString('ru-RU')+' КиБ'))
-  time+=6*day
-  tick()
-  assert.ok(statSync(file).size<before)
-  const SQL=await initSqlJs(), disk=new SQL.Database(readFileSync(file))
-  assert.deepEqual(disk.exec('SELECT summary FROM cache')[0].values,[['new']])
-  for(const table of ['receipts','events','quota'])
-    assert.equal(disk.exec('SELECT count(*) FROM '+table)[0].values[0][0],0)
-  disk.close()
-  store.close()
   unlinkSync(file)
   rmdirSync(dir)
 })
@@ -200,8 +140,7 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   t.mock.method(Client.prototype,'login',async function(){ client=this })
   t.mock.method(globalThis,'fetch',async(url,opts)=>{
     requests++
-    if(requests===4) return throttled('tokens per day (TPD)',600)
-    if(requests===2) return Response.json({error:{message:'PRIVATE_TEST_CONTENT'}},{status:400})
+    if(requests===3) return throttled('tokens per day (TPD)',600)
     const input=JSON.parse(opts.body).messages[1].content
     assert.match(input,/UserA/)
     assert.doesNotMatch(input,/youtu\.be/)
@@ -211,7 +150,7 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   assert.equal(client.listenerCount(Events.MessageCreate),0)
   client.application={id:'123'}
   const log=t.mock.method(console,'log',()=>{})
-  const errors=t.mock.method(console,'error',()=>{})
+  t.mock.method(console,'error',()=>{})
   const registered=[]
   const server={id:'456',client,available:true}
   server.commands=new GuildApplicationCommandManager(server)
@@ -323,28 +262,13 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   assert.match(sent.content,/из кеша/)
   assert.equal(requests,1)
   guild.members.fetch=async()=>member
-  const failed=await press(buttons[1].custom_id,{id:'20'})
-  assert.match(failed.content,/Groq.*HTTP 400/)
-  assert.equal(requests,2)
-  channel.messages.fetch=async()=>{throw new TypeError('PRIVATE_TEST_CONTENT')}
-  const broken=await press(buttons[0].custom_id,{id:'21'})
-  assert.match(broken.content,/чтение канала.*TypeError.*core\.js:\d+/)
-  const logs=errors.mock.calls.map(c=>c.arguments.join(' ')).join('\n')
-  assert.match(logs,/API 400/)
-  assert.match(logs,/чтение канала.*TypeError/)
-  assert.doesNotMatch(logs+failed.content+broken.content,/PRIVATE_TEST_CONTENT|youtu\.be|UserA/)
   channel.messages.fetch=async()=>new Map(['3','4','5','6','7','8'].map(id=>[id,{...entry,id,content:' Тест'.repeat(500)}]))
   const partial=await press(buttons[1].custom_id,{id:'10'})
   assert.equal(posts.length,2)
-  assert.match(posts[1].content,/Неполная сводка/)
+  assert.match(posts[1].content,/Часть 1/)
   assert.match(partial.content,/Опубликовано частей — 1/)
   assert.match(partial.content,/суточный лимит/)
-  const id=partial.content.match(/Запрос (№\d+)/)[1]
-  const trace='/summary '+id
-  const lines=log.mock.calls.filter(c=>c.arguments[0]===trace).map(c=>c.arguments[1])
-  assert.deepEqual(lines,['· начало','· завершение'])
-  assert.ok(errors.mock.calls.some(c=>c.arguments[0]===trace && c.arguments[2].includes('API 429')))
-  assert.equal(requests,4)
+  assert.equal(requests,3)
 })
 
 const record=(n=1000)=>JSON.stringify(['UserA',' Тест'.repeat(n),''])
@@ -367,15 +291,15 @@ function simulate(t,responses) {
 function throttled(message,seconds) {
   return Response.json({error:{message}},{status:429,headers:{'retry-after':String(seconds)}})
 }
-test('20k input: one post for all batches without a merge call',async t=>{
+test('20k input: each part delivered before the next request, without a merge call',async t=>{
   const rows=Array.from({length:20},()=>record(500))
   const {generate,calls}=simulate(t,['one','two','three','four'])
   const posts=[]
   await publishBatches({scope:['long'],rows,refs:refsFor(20),generate,publish:async part=>{
     posts.push(part)
-    assert.equal(calls.length,4)
+    assert.equal(posts.length,calls.length)
   }})
-  assert.deepEqual(posts.map(p=>p.summary),[['one','two','three','four'].map((d,i)=>bullet(d,i*5)).join('\n')])
+  assert.deepEqual(posts.map(p=>p.summary),['one','two','three','four'].map((d,i)=>bullet(d,i*5)))
   assert.deepEqual(calls.flatMap(call=>call.split('\n').map(line=>line.slice(2))),rows)
   await publishBatches({scope:['long'],rows,refs:refsFor(20),generate,publish:async()=>{}})
   assert.equal(calls.length,4)
@@ -384,77 +308,19 @@ test('minute limit retries only the unfinished part after Retry-After',async t=>
   const {generate,calls,waits}=simulate(t,['one',throttled('tokens per minute (TPM)',12),'two'])
   const parts=[]
   await publishBatches({scope:['retry'],rows:[record(1700),record(1701)],refs:refsFor(20),generate,
-    publish:async p=>{parts.push(p.summary);assert.equal(calls.length,3)}})
-  assert.deepEqual(parts,[['one','two'].map(bullet).join('\n')])
+    publish:async p=>{parts.push(p.summary);assert.equal(calls.length,parts.length===1?1:3)}})
+  assert.deepEqual(parts,['one','two'].map(bullet))
   assert.deepEqual(waits,[12000])
   assert.equal(calls[1],calls[2])
   assert.notEqual(calls[0],calls[1])
 })
 test('low remaining tokens causes proactive pause',async t=>{
-  const first=Response.json({choices:[{message:{content:points('first')}}]},
+  const first=Response.json({choices:[{message:{content:'first'}}]},
     {headers:{'x-ratelimit-remaining-tokens':'100','x-ratelimit-reset-tokens':'7.66s'}})
   const {generate,waits}=simulate(t,[first,'second'])
   await generate('a')
   await generate('b')
   assert.deepEqual(waits,[7660])
-})
-test('transient Groq failures retry only the failed batch and preserve the result in cache',async t=>{
-  const store=openStore(null)
-  t.after(()=>store.close())
-  const {generate,calls}=simulate(t,['first',new Response(null,{status:503}),'second'])
-  const posts=[]
-  const run=()=>publishBatches({scope:['temporary'],store,rows:[record(1700),record(1701)],refs:refsFor(2),
-    generate,publish:async part=>posts.push(part.summary)})
-  await run()
-  await run()
-  assert.equal(calls.length,3)
-  assert.equal(calls[1],calls[2])
-  assert.notEqual(calls[0],calls[1])
-  assert.equal(posts[0],[bullet('first',0),bullet('second',1)].join('\n'))
-  assert.equal(posts[1],posts[0])
-})
-test('malformed, incomplete and empty Groq responses have a bounded retry',async t=>{
-  const bad=[
-    Response.json({choices:[]}),
-    Response.json({choices:[{finish_reason:'length'}]}),
-    Response.json({choices:[{message:{content:'{"points":['}}]}),
-    Response.json({choices:[{message:{content:'{"points":[null]}'}}]}),
-    new Response('bad gateway')
-  ]
-  const {calls,generate}=simulate(t,[...bad.flatMap(r=>[r,'ok']),new Response(null,{status:502}),new Response(null,{status:502})])
-  for(const _ of bad) assert.equal(await generate('test'),points('ok'))
-  await assert.rejects(generate('test'),/API 502/)
-  assert.equal(calls.length,2*bad.length+2)
-})
-test('a schema rejection uses the simpler strict schema only once, without disabling citations',async t=>{
-  const store=openStore(null)
-  t.after(()=>store.close())
-  let calls=0
-  t.mock.method(globalThis,'fetch',async(url,opts)=>{
-    const body=JSON.parse(opts.body)
-    const schema=body.response_format.json_schema
-    assert.equal(schema.strict,true)
-    if(++calls===1) {
-      assert.match(body.messages[0].content,/importance/)
-      return Response.json({error:{code:'json_validate_failed'}},{status:400})
-    }
-    assert.doesNotMatch(body.messages[0].content,/importance/)
-    assert.deepEqual(schema.schema.properties.points.items.required,['source','author','detail'])
-    return Response.json({choices:[{message:{content:points('подтвердил встречу')}}]})
-  })
-  const posts=[]
-  await publishBatches({scope:['simple'],rows:[record(1)],refs:refsFor(1),store,
-    generate:data=>ask(data,{store,sleep:async()=>{}}),publish:async part=>posts.push(part.summary)})
-  assert.equal(calls,2)
-  assert.deepEqual(posts,[bullet('подтвердил встречу',0)])
-})
-test('permanent errors and model refusals are not retried',async t=>{
-  const {calls,generate}=simulate(t,[new Response(null,{status:401}),new Response(null,{status:403}),
-    Response.json({choices:[{finish_reason:'content_filter'}]})])
-  await assert.rejects(generate('test'),/API 401/)
-  await assert.rejects(generate('test'),/API 403/)
-  await assert.rejects(generate('test'),/filtered/)
-  assert.equal(calls.length,3)
 })
 test('daily limit retains first post and avoids futile retries',async t=>{
   const {generate,calls,waits}=simulate(t,['one',throttled('tokens per day (TPD)',600)])
@@ -471,7 +337,7 @@ test('oversize requests split again and keep links in the correct part',async t=
   await publishBatches({scope:['oversize'],rows:[record(1),record(2)],refs:refsFor(2),
     generate,publish:async p=>posts.push(p)})
   assert.deepEqual(calls,[[record(1),record(2)].map(numbered).join('\n'),'1 '+record(1),'1 '+record(2)])
-  assert.deepEqual(posts.map(p=>p.summary),[['one','two'].map(bullet).join('\n')])
+  assert.deepEqual(posts.map(p=>p.summary),['one','two'].map(bullet))
   await publishBatches({scope:['oversize'],rows:[record(1),record(2)],refs:refsFor(2),
     generate,publish:async()=>{}})
   assert.equal(calls.length,3)
@@ -505,10 +371,10 @@ test('SQLite restart: recover interrupted delivery, reuse existing posts and rep
     const result=[]
     await publishBatches({scope:['chan','24'],rows,ids:['a','b','c'],refs:refsFor(20),store:db,
       generate:async input=>{generations.push(input);return points('answer '+generations.length)},
-      publish:async({entries})=>{
-        result.push(...await deliver(target,entries,async text=>{
-          if(blocked) throw Error('Discord unavailable')
-          sent.push(text.split('\n').length)
+      publish:async({number,entries})=>{
+        result.push(...await deliver(target,entries,async()=>{
+          if(blocked && number===2) throw Error('Discord unavailable')
+          sent.push(number)
           const id=String(sent.length)
           visible.set(id,{id,url:'link'+id})
           return visible.get(id)
@@ -517,27 +383,25 @@ test('SQLite restart: recover interrupted delivery, reuse existing posts and rep
     return result
   }
   await assert.rejects(run(),/Discord unavailable/)
-  assert.equal(generations.length,3)
-  assert.deepEqual(sent,[])
+  assert.equal(generations.length,2)
+  assert.deepEqual(sent,[1])
   db.close()
   db=openStore(file,()=>now)
   blocked=false
-  assert.deepEqual((await run()).map(p=>p.reused),[false])
-  assert.deepEqual(sent,[3])
+  assert.deepEqual((await run()).map(p=>p.reused),[true,false,false])
+  assert.deepEqual(sent,[1,2,3])
   assert.equal(generations.length,3)
-  assert.deepEqual((await run()).map(p=>p.url),['link1'])
-  visible.delete('1')
-  assert.deepEqual((await run()).map(p=>p.reused),[false])
+  assert.deepEqual((await run()).map(p=>p.url),['link1','link2','link3'])
+  visible.delete('2')
+  assert.deepEqual((await run()).map(p=>p.reused),[true,false,true])
   assert.equal(generations.length,3)
-  assert.deepEqual(sent,[3,3])
+  assert.deepEqual(sent,[1,2,3,2])
   rows[2]=record(1610)
-  assert.deepEqual((await run()).map(p=>p.reused),[true,false])
+  assert.deepEqual((await run()).map(p=>p.reused),[true,true,false])
   assert.equal(generations.length,4)
-  assert.deepEqual(sent,[3,3,1])
   now+=1200000
-  assert.deepEqual((await run()).map(p=>p.reused),[false])
+  assert.deepEqual((await run()).map(p=>p.reused),[false,false,false])
   assert.equal(generations.length,7)
-  assert.deepEqual(sent,[3,3,1,3])
 })
 
 test('interrupted generation resumes at next part and edits invalidate only changed chunks',async t=>{
@@ -550,34 +414,34 @@ test('interrupted generation resumes at next part and edits invalidate only chan
     generate:async data=>{
       calls.push(data)
       if(calls.length===2) throw Error('API 429')
-      return points('OK '+calls.length)
+      return points('OK')
     },
-    publish:part=>deliver(target,part.entries,async text=>{
-      sent.push(text.split('\n').length)
+    publish:part=>deliver(target,part.entries,async()=>{
+      sent.push(part.number)
       return {id:String(sent.length),url:'url'}
     },store)})
   await assert.rejects(run(),/429/)
   assert.deepEqual(sent,[1])
   await run()
-  assert.deepEqual(sent,[1,2])
+  assert.deepEqual(sent,[1,2,3])
   assert.deepEqual(calls,[rows[0],rows[1],rows[1],rows[2]].map(r=>'1 '+r))
   rows.push(record(1))
   ids.push('4')
   await run()
   assert.equal(calls.length,5)
   assert.match(calls.at(-1),/previousSummary/)
-  assert.deepEqual(sent,[1,2])
+  assert.deepEqual(sent,[1,2,3])
   rows[1]=record(1703)
   await run()
   assert.equal(calls.length,6)
   assert.equal(calls.at(-1),'1 '+rows[1])
-  assert.deepEqual(sent,[1,2,1])
+  assert.deepEqual(sent,[1,2,3,2])
   rows.pop()
   ids.pop()
   await run()
   assert.equal(calls.length,7)
   assert.equal(calls.at(-1),'1 '+rows[2])
-  assert.deepEqual(sent,[1,2,1])
+  assert.deepEqual(sent,[1,2,3,2])
 })
 
 test('temporary Discord lookup error never causes a duplicate',async()=>{
@@ -776,11 +640,11 @@ test('24h: aging out a whole part does not move or regenerate the next two',asyn
       publish:async part=>{text+=part.summary}})
     return text
   }
-  assert.match(await run(),/summary1.*summary2.*summary3/s)
+  assert.match(await run(),/summary1.*summary2.*summary3/)
   time+=60000
   const text=await run()
   assert.doesNotMatch(text,/summary1/)
-  assert.match(text,/summary2.*summary3/s)
+  assert.match(text,/summary2.*summary3/)
   assert.equal(calls,3)
   rows[1]={...rows[1],id:'105',url:'https://discord.com/channels/1/2/105',createdTimestamp:time-1000}
   const replaced=await run()
@@ -789,7 +653,7 @@ test('24h: aging out a whole part does not move or regenerate the next two',asyn
   assert.equal(calls,4)
 })
 
-test('at most five single sentences in one post, even when reloaded from cache',async t=>{
+test('seven detailed points fit Discord in order, even when reloaded from cache',async t=>{
   const store=openStore(null)
   t.after(()=>store.close())
   const rows=Array.from({length:7},(_,i)=>record(1+i))
@@ -799,181 +663,11 @@ test('at most five single sentences in one post, even when reloaded from cache',
     const pages=[]
     await publishBatches({scope:['7','24'],store,rows,refs:refsFor(7),generate:async()=>{
       calls++
-      return JSON.stringify({points:rows.map((_,i)=>({author:'UserA',source:7-i,detail:(7-i)+' '+detail}))})
+      return JSON.stringify({points:rows.map((_,i)=>({author:'UserA',source:7-i,detail}))})
     },publish:async part=>pages.push(part.summary)})
-    assert.equal(pages.length,1)
+    assert.ok(pages.length>1)
     assert.ok(pages.every(p=>p.length<=1800))
-    assert.deepEqual(pages.join('\n').split('\n'),rows.slice(2).map((_,i)=>bullet((i+3)+' Обсуждал дату, причины и итоги встречи.',i+2)))
+    assert.deepEqual(pages.join('\n').split('\n'),rows.map((_,i)=>bullet(detail.trim(),i)))
   }
   assert.equal(calls,1)
-})
-
-test('seven batches yield a single chronological shortlist including a late decision',async t=>{
-  const store=openStore(null)
-  t.after(()=>store.close())
-  const rows=Array.from({length:7},(_,i)=>record(1600+i))
-  const refs=refsFor(7)
-  const decisions=[2,1,2,1,2,2,3]
-  let calls=0
-  for(let round=0;round<2;round++) {
-    const sent=[]
-    await publishBatches({scope:['week','24'],rows,refs,store,generate:async()=>{
-      const i=calls++
-      const detail=i===6?'назначил запуск на пятницу. Участники согласились.':'предложил маршрут '+i+'.'
-      return JSON.stringify({points:[{source:1,author:'UserA',detail,importance:decisions[i]}]})
-    },publish:async part=>sent.push(part.summary)})
-    assert.equal(calls,7)
-    assert.deepEqual(sent,[[0,2,4,5,6].map(i=>bullet(i===6?'назначил запуск на пятницу.':'предложил маршрут '+i+'.',i)).join('\n')])
-  }
-})
-
-test('emoji reactions and empty selections produce no public post and are cached',async t=>{
-  const store=openStore(null)
-  t.after(()=>store.close())
-  let calls=0
-  for(const [text,reply] of [['😀',points('отправил смайлик')],['Привет!','{"points":[]}']]) {
-    const rows=[JSON.stringify(['UserA',text,''])]
-    for(let i=0;i<2;i++) await publishBatches({scope:[text],rows,refs:refsFor(1),store,
-      generate:async()=>{calls++;return reply},publish:async()=>assert.fail('nothing to publish')})
-  }
-  assert.equal(calls,2)
-})
-
-test('repeated events collapse and long sentences end within 120 characters',async t=>{
-  const store=openStore(null)
-  t.after(()=>store.close())
-  const rows=[record(1600),record(1601)]
-  const posts=[]
-  await publishBatches({scope:['repeat'],rows,refs:refsFor(2),store,
-    generate:async()=>points('предложил обсудить '+'подготовку к запуску '.repeat(12)),
-    publish:async part=>posts.push(part.summary)})
-  assert.equal(posts.length,1)
-  assert.match(posts[0],/^- \*\*UserA\*\*: .{80,119}… · \[сообщение\]\(.*\/10\)$/u)
-})
-
-test('Discord reply context is restricted to this channel and selected period',async t=>{
-  const store=openStore(null)
-  t.after(()=>store.close())
-  const message=(id,text,ref,channelId='source')=>({
-    id:String(id),author:{username:'Robot'+id},content:text,
-    createdTimestamp:now.toMillis()-(100-id)*1000,url:'https://discord.com/channels/1/2/'+id,
-    attachments:new Map(),reference:ref?{channelId,messageId:String(ref)}:null
-  })
-  const messages=[
-    message(1,'Вне периода'),
-    message(2,'Когда запустим маяк? https://example.org/X'),
-    message(3,'После проверки, в полдень',2),
-    message(4,'ok',2,'elsewhere'),
-    message(5,'да',1)
-  ]
-  const channel={id:'source',messages:{fetch:async()=>new Map(messages.map(m=>[m.id,m]))}}
-  const read=()=>collect(channel,now.minus({seconds:98}),now,store)
-  const history=await read()
-  const rows=history.rows.map(r=>JSON.parse(r))
-  assert.equal(rows.length,4)
-  assert.deepEqual(rows[1][3].replyTo,['Robot2','Когда запустим маяк?','ссылка'])
-  assert.equal(rows[2].length,3)
-  assert.equal(rows[3].length,3)
-  assert.doesNotMatch(history.rows.join(''),/example.org|Вне периода/)
-  let calls=0
-  async function run(history) {
-    let output
-    await publishBatches({...history,scope:['source','24'],store,generate:async input=>{
-      calls++
-      assert.match(input,/replyTo/)
-      return JSON.stringify({points:[
-        {source:2,author:'Robot3',topic:'Запуск маяка',detail:'предложил включить маяк в полдень после проверки.'},
-        {source:1,author:'Robot2',topic:'Запуск маяка',detail:'спросил, когда запустят маяк.'}
-      ]})
-    },publish:async part=>{output=part.summary}})
-    return output
-  }
-  const output=await run(history)
-  assert.equal(output.split('\n').length,2)
-  assert.doesNotMatch(output,/Запуск маяка/)
-  assert.match(output,/Robot2.*\/2\)\n- .*Robot3.*полдень.*\/3\)/)
-  assert.equal(await run(await read()),output)
-  assert.equal(calls,1)
-  messages[1].content='Когда включаем запасной маяк?'
-  await run(await read())
-  assert.equal(calls,2)
-})
-
-test('short replies at batch boundaries get background but no extra citations or generation on cache hits',async t=>{
-  const store=openStore(null)
-  t.after(()=>store.close())
-  const refs=refsFor(2).map((r,i)=>({...r,time:now.toMillis()+i*1000}))
-  const rows=['Включить маяк во вторник?','Подходит'].map(text=>JSON.stringify(['UserA',text,'']))
-  const calls=[]
-  const run=async scope=>{
-    const posts=[]
-    await publishBatches({scope:[scope],rows,refs,store,generate:async data=>{
-      calls.push(data)
-      if(data.includes('\n')) throw Error('API 413')
-      return points(data.includes('nearby')?'обсудил дату':'предложил включить маяк')
-    },publish:async part=>posts.push(part.summary)})
-    return posts
-  }
-  const posts=await run('context')
-  assert.equal(calls.length,3)
-  assert.deepEqual(JSON.parse(calls[2].slice(2))[3].nearby,[['UserA','Включить маяк во вторник?','']])
-  assert.deepEqual(posts,[[bullet('предложил включить маяк',0),bullet('обсудил дату',1)].join('\n')])
-  assert.deepEqual(await run('context'),posts)
-  assert.equal(calls.length,3)
-  refs[1].time+=3600000
-  await run('gap')
-  assert.doesNotMatch(calls.at(-1),/nearby|маяк/)
-})
-
-test('legacy verbose cache is bypassed once and compact entries are reused',async t=>{
-  const store=openStore(null)
-  t.after(()=>store.close())
-  const refs=refsFor(2)
-  const rows=['Проверил лампу','Включил маяк'].map(text=>JSON.stringify(['UserA',text,'']))
-  const old={source:1,author:'UserA',topic:'Запуск маяка',detail:'проверил лампу.'}
-  await store.cached(['context-v1','legacy',0,0],['1 '+rows[0]],async()=>JSON.stringify([old]),
-    false,[[undefined,'UserA','Проверил лампу','',undefined]])
-  const posts=[]
-  const run=(n,generate)=>publishBatches({scope:['legacy'],rows:rows.slice(0,n),refs,store,generate,
-    publish:async part=>posts.push(part.summary)})
-  await run(1,async()=>points(old.detail))
-  await run(1,()=>assert.fail('expected a cache hit'))
-  await run(2,async data=>{
-    assert.match(data,/previousSummary/)
-    assert.doesNotMatch(data,/topic|Запуск маяка/)
-    return JSON.stringify({points:[old,{source:2,author:'UserA',detail:'включил маяк.'}]})
-  })
-  const first=bullet(old.detail,0)
-  assert.deepEqual(posts,[first,first,first+'\n'+bullet('включил маяк.',1)])
-})
-
-test('incremental update recovers the omitted question and sends only bullets',async t=>{
-  const store=openStore(null)
-  t.after(()=>store.close())
-  const refs=refsFor(3).map((r,i)=>({...r,time:now.toMillis()+i*1000}))
-  const rows=['Проверил лампу','Во вторник включаем маяк?','Да, если будет туман.'].map(text=>JSON.stringify(['UserA',text,'']))
-  const calls=[],sent=[]
-  const target={id:'5',messages:{fetch:async()=>({url:'existing'})}}
-  async function run(n) {
-    await publishBatches({scope:['update'],rows:rows.slice(0,n),refs,store,generate:async data=>{
-      calls.push(data)
-      const points=[{source:1,author:'UserA',detail:'проверил лампу.'}]
-      if(n===3) points.push({source:3,author:'UserA',detail:'согласился включить маяк во вторник при тумане.'})
-      return JSON.stringify({points})
-    },publish:async part=>deliver(target,part.entries,async text=>{
-      sent.push(text)
-      return {id:String(sent.length),url:'sent'}
-    },store)})
-  }
-  await run(2)
-  await run(3)
-  await run(3)
-  assert.equal(calls.length,2)
-  assert.match(calls[1],/previousSummary/)
-  assert.match(calls[1],/nearby.*Во вторник включаем маяк/)
-  assert.equal(sent.length,2)
-  assert.equal(sent[0],bullet('проверил лампу.',0))
-  assert.equal(sent[1],bullet('согласился включить маяк во вторник при тумане.',2))
-  assert.ok(sent[1].includes(refs[2].url))
-  assert.ok(!sent[1].includes(refs[0].url))
 })
