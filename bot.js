@@ -1,3 +1,4 @@
+import {state} from './state.js'
 import { Client, GatewayIntentBits as G, Events, MessageFlags, AttachmentBuilder } from 'discord.js'
 import { accessible, collect, period, cachedSummary, cooldown } from './core.js'
 
@@ -13,9 +14,13 @@ const menuLimited=cooldown(10000)
 const runLimited=cooldown(30000)
 client.once(Events.ClientReady,c=>console.log('Бот готов',c.user.tag))
 client.on(Events.MessageCreate,async m=>{
-  if(!m.guild || m.author.bot || m.content.trim().toLowerCase()!=='!summary') return
+  if(!m.guild || m.author.bot || !/^!(summary|limits)$/i.test(m.content.trim())) return
   if(menuLimited(m.author.id)) return
   try {
+    if(m.content.trim().toLowerCase()==='!limits') {
+      await m.channel.send({content:state.report()})
+      return
+    }
     await m.channel.send({content:'Выберите канал и период. Результат увидите только вы.',
       components:[row(button('open:'+m.author.id,'Выбрать канал'))]})
   } catch {console.error('Не удалось отправить меню. Проверьте права бота.')}
@@ -71,7 +76,9 @@ async function handle(i) {
     if(!channel) return i.editReply(denied)
     const {rows,refs}=await collect(channel,...range)
     if(!rows.length && !refs.length) return i.editReply('За этот период сообщений участников нет.')
-    const summary=await cachedSummary(id,rows)
+    const archive=!value && range[1].equals(range[0].plus({days:1}))
+    const scope=[id,value || range[0].toISODate(),zone]
+    const summary=await cachedSummary(scope,rows,undefined,archive)
     if(!await check()) return i.editReply(denied)
     const header='**<#'+id+'>** · '+range.map(d=>d.toFormat('dd.MM.yyyy HH:mm')).join(' — ')+' ('+zone+')'
     let content=header+'\n'+summary
@@ -92,7 +99,7 @@ client.on(Events.InteractionCreate,i=>{
   if(!i.inCachedGuild() || !(i.isButton() || i.isStringSelectMenu() || i.isModalSubmit())) return
   handle(i).catch(async e=>{
     console.error(e.name,e.code || (e.message.startsWith('API ')?e.message:'Ошибка обработки'))
-    const content=e.message==='API 429'?'Достигнут лимит Groq. Повторите запрос позже.':e.message==='API 401'?'Администратору нужно проверить GROQ_API_KEY.':'Не удалось подготовить результат. Проверьте права Discord, ключ и лимиты Groq или попробуйте позже.'
+    const content=e.message==='API 429'?(e.until?'Лимит Groq. Повторите <t:'+Math.ceil(e.until/1000)+':R>.':'Лимит Groq. Сервис не сообщил время ожидания.'):e.message==='API 401'?'Администратору нужно проверить GROQ_API_KEY.':'Не удалось подготовить результат. Проверьте права Discord, ключ и лимиты Groq или попробуйте позже.'
     try {
       if(i.deferred || i.replied) await i.editReply({content,components:[]})
       else await i.reply({content,flags:privateFlags})

@@ -1,0 +1,90 @@
+import initSqlJs from 'sql.js'
+import fs from 'node:fs'
+import {join} from 'node:path'
+import {createHash} from 'node:crypto'
+
+const SQL=await initSqlJs()
+export const model=process.env.GROQ_MODEL || 'openai/gpt-oss-120b'
+const day=86400000
+export function openStore(file,clock=Date.now) {
+  const db=new SQL.Database(file && fs.existsSync(file)?fs.readFileSync(file):undefined)
+  db.run(`CREATE TABLE IF NOT EXISTS cache(k TEXT PRIMARY KEY, digest TEXT, n INTEGER, summary TEXT, expires INTEGER);
+    CREATE TABLE IF NOT EXISTS events(t INTEGER, kind TEXT, tokens INTEGER);
+    CREATE TABLE IF NOT EXISTS quota(id INTEGER PRIMARY KEY, t INTEGER, data TEXT);`)
+  function save() {
+    db.run('DELETE FROM cache WHERE expires<=?',[clock()])
+    db.run('DELETE FROM events WHERE t<=?',[clock()-day])
+    if(file) {
+      fs.writeFileSync(file+'.tmp',db.export(),{mode:0o600})
+      fs.renameSync(file+'.tmp',file)
+    }
+  }
+  function one(sql,args=[]) {
+    return db.exec(sql,args)[0]?.values[0] || []
+  }
+  function event(kind,tokens=null) {
+    db.run('INSERT INTO events VALUES(?,?,?)',[clock(),kind,tokens])
+    save()
+  }
+  function record(res,tokens) {
+    const h=res.headers
+    const get=k=>h.get('x-ratelimit-'+k)
+    const retry=Number(h.get('retry-after'))
+    const q={requests:get('remaining-requests'),total:get('limit-requests'),
+      tokens:get('remaining-tokens'),minute:get('limit-tokens'),
+      until:res.status===429 && retry>0?clock()+Math.ceil(retry)*1000:0}
+    db.run('INSERT OR REPLACE INTO quota VALUES(1,?,?)',[clock(),JSON.stringify(q)])
+    event(res.ok?'api':'error',tokens)
+    return q.until
+  }
+  function until() {
+    const [data]=one('SELECT data FROM quota')
+    return data?JSON.parse(data).until:0
+  }
+  function report() {
+    const [t,data]=one('SELECT t,data FROM quota')
+    const q=JSON.parse(data || '{}')
+    const lines=['**Groq · '+model+'**']
+    if(t) {
+      lines.push('По данным Groq <t:'+Math.floor(t/1000)+':R>')
+      if(q.requests!=null) lines.push('Остаток запросов за сутки — '+q.requests+' / '+q.total)
+      if(q.tokens!=null) lines.push('Остаток токенов за минуту — '+q.tokens+' / '+q.minute)
+      if(q.until>clock()) lines.push('Повторить <t:'+Math.ceil(q.until/1000)+':R>')
+    } else lines.push('Данные Groq появятся после первого запроса.')
+    const [calls,tokens,hits,summaries,errors,missing]=one(`SELECT count(*) FILTER(WHERE kind='api'),coalesce(sum(tokens),0),
+      count(*) FILTER(WHERE kind='hit'),count(*) FILTER(WHERE kind='summary'),
+      count(*) FILTER(WHERE kind='error'),count(*) FILTER(WHERE kind='api' AND tokens IS NULL)
+      FROM events WHERE t>?`,[clock()-day])
+    const cap=Number(process.env.GROQ_TPD || 200000)
+    lines.push('**Этот бот за последние 24 часа**','Успешных запросов — '+calls+' · ошибок — '+errors,
+      'Учтено токенов — '+tokens+' · ориентир на сутки — '+cap,
+      'Новых и обновлённых сводок — '+summaries+' · из кеша — '+hits)
+    if(summaries && tokens && !missing && q.requests!=null) {
+      const remaining=Math.max(0,Math.floor(Math.min((cap-tokens)*summaries/tokens,Number(q.requests)*summaries/calls)))
+      lines.push('По среднему расходу осталось примерно '+remaining+' генераций. Другие приложения и восстановление квоты не учтены.')
+    }
+    return lines.join('\n')
+  }
+  const pending=new Map()
+  async function cached(scope,rows,generate,archive=false) {
+    const k=JSON.stringify([model,scope])
+    const digest=n=>createHash('sha256').update(JSON.stringify(rows.slice(0,n))).digest('hex')
+    const full=digest(rows.length)
+    const task=k+full
+    if(pending.has(task)) return pending.get(task)
+    const [old,n,summary]=one('SELECT digest,n,summary FROM cache WHERE k=? AND expires>?',[k,clock()])
+    if(old===full) {event('hit');return summary}
+    const input=n && n<rows.length && old===digest(n)
+      ? [JSON.stringify({previousSummary:summary}),...rows.slice(n)] : rows
+    const job=Promise.resolve().then(()=>generate(input)).then(result=>{
+      db.run('INSERT OR REPLACE INTO cache VALUES(?,?,?,?,?)',[k,full,rows.length,result,clock()+(archive?30*day:1200000)])
+      event('summary')
+      return result
+    }).finally(()=>pending.delete(task))
+    pending.set(task,job)
+    return job
+  }
+  save()
+  return {cached,record,report,until,close:()=>db.close()}
+}
+export const state=openStore(process.argv[1]?.endsWith('.test.js')?null:join(process.env.STATE_DIRECTORY || '.', 'summary.sqlite'))

@@ -77,3 +77,49 @@ test('cooldown per user',()=>{
   assert.equal(limited('a'),true)
   assert.equal(limited('b'),false)
 })
+import {openStore} from './state.js'
+import {mkdtempSync,unlinkSync,rmdirSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+test('persistent cache, TTL, edits, deletion, rolling window and archive',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'summary-'))
+  const file=join(dir,'test.sqlite')
+  let time=100000000
+  let db=openStore(file,()=>time)
+  const inputs=[]
+  const run=async rows=>{inputs.push(rows);return 'summary'+inputs.length}
+  await db.cached('24',['a','b'],run)
+  db.close()
+  db=openStore(file,()=>time)
+  time+=1199999
+  assert.equal(await db.cached('24',['a','b'],run),'summary1')
+  time++
+  assert.equal(await db.cached('24',['a','b'],run),'summary2')
+  await db.cached('24',['a','b','c'],run)
+  assert.deepEqual(inputs.at(-1),['{"previousSummary":"summary2"}','c'])
+  for(const rows of [['a','edit','c'],['a','c'],['c','d']]){
+    await db.cached('24',rows,run)
+    assert.deepEqual(inputs.at(-1),rows)
+  }
+  const first=await db.cached('date',['x'],run,true)
+  time+=86400000
+  assert.equal(await db.cached('date',['x'],run,true),first)
+  time+=29*86400000
+  assert.notEqual(await db.cached('date',['x'],run,true),first)
+  db.close()
+  unlinkSync(file)
+  rmdirSync(dir)
+})
+test('actual quota headers, local usage, retry time and expiry',()=>{
+  let t=100000000
+  const db=openStore(null,()=>t)
+  db.record(new Response(null,{headers:{'x-ratelimit-remaining-requests':'99','x-ratelimit-limit-requests':'100','x-ratelimit-remaining-tokens':'6000','x-ratelimit-limit-tokens':'8000'}}),2000)
+  assert.match(db.report(),/99 \/ 100/)
+  assert.match(db.report(),/6000 \/ 8000/)
+  assert.match(db.report(),/токенов — 2000/)
+  db.record(new Response(null,{status:429,headers:{'retry-after':'32'}}))
+  assert.equal(db.until(),t+32000)
+  t+=86400000
+  assert.match(db.report(),/токенов — 0/)
+  db.close()
+})
