@@ -28,7 +28,7 @@ function failure(e) {
 const menuLimited=cooldown(10000)
 const runLimited=cooldown(30000)
 const commands=[
-  {name:'summary',description:'Выбрать канал и период, затем опубликовать пересказ в выбранном канале'},
+  {name:'summary',description:'Выбрать источник и период, затем опубликовать пересказ здесь'},
   {name:'limits',description:'Показать в чате лимиты Groq и статистику бота за 24 часа'}
 ]
 const registering=new Set()
@@ -56,9 +56,10 @@ client.once(Events.ClientReady,async c=>{
 client.on(Events.GuildCreate,register)
 client.on(Events.GuildAvailable,guild=>{if(client.isReady()) return register(guild)})
 
-function canPublish(channel,member,bot) {
-  return accessible(channel,member,bot) &&
-    [member,bot].every(actor=>channel.permissionsFor(actor)?.has(P.SendMessages))
+function canPublish(target,member,bot) {
+  if(!target?.isSendable()) return false
+  const send=target.isThread()?P.SendMessagesInThreads:P.SendMessages
+  return [member,bot].every(actor=>actor && target.permissionsFor(actor)?.has(P.ViewChannel | send))
 }
 
 async function handle(i) {
@@ -74,37 +75,39 @@ async function handle(i) {
     if(slash) await i.deferReply({flags:privateFlags})
     else await i.deferUpdate()
     const channels=[...i.guild.channels.cache.values()]
-      .filter(c=>canPublish(c,i.member,i.guild.members.me))
+      .filter(c=>accessible(c,i.member,i.guild.members.me))
       .sort((a,b)=>a.position-b.position)
-    if(!channels.length) return i.editReply({content:'Нужен канал, где вы и бот можете читать историю и отправлять сообщения.',components:[]})
+    if(!channels.length) return i.editReply({content:'Нужен канал, где вы и бот можете читать историю.',components:[]})
     const last=Math.ceil(channels.length/25)-1
     const page=slash?0:Math.min(Number(id),last)
     const options=channels.slice(page*25,page*25+25).map(c=>({
       label:c.name,value:c.id,description:c.parent?.name || 'Без категории'}))
-    const components=[row({type:3,custom_id:'select',placeholder:'Текстовый канал',options})]
+    const components=[row({type:3,custom_id:'select',placeholder:'Откуда взять переписку?',options})]
     const nav=[]
     if(page) nav.push(button('page:'+(page-1),'Назад'))
     if(page<last) nav.push(button('page:'+(page+1),'Далее'))
     if(nav.length) components.push(row(...nav))
-    return i.editReply({content:'Выберите канал ('+(page+1)+'/'+(last+1)+'). Текст и имена участников получит Groq. Пересказ увидят все в выбранном канале.',components})
+    return i.editReply({content:'Выберите канал ('+(page+1)+'/'+(last+1)+'). Текст и имена участников получит Groq. Пересказ появится здесь, в <#'+i.channelId+'>.',components})
   }
   if(action==='select') {
     const channel=i.values[0]
-    return i.update({content:'Сводка появится в <#'+channel+'> сразу после выбора периода. Часовой пояс — '+zone,components:[row(
-      button('publish:'+channel+':24','Последние 24 часа'),
-      button('publish:'+channel+':48','Последние 2 дня'),
-      button('publishDate:'+channel,'Своя дата'))]})
+    const notice=channel===i.channelId?'':'\nСводку увидят и те, у кого нет доступа к исходному каналу. Выбирайте период, только если перепиской можно поделиться здесь.'
+    return i.update({content:'Источник — <#'+channel+'>. После выбора периода опубликую сводку в <#'+i.channelId+'>. Часовой пояс — '+zone+notice,components:[row(
+      button('here:'+channel+':24','Последние 24 часа'),
+      button('here:'+channel+':48','Последние 2 дня'),
+      button('hereDate:'+channel,'Своя дата'))]})
   }
-  if(['open','date','run'].includes(action)) return reply('Меню устарело. Используйте /summary.')
-  if(action==='publishDate') return i.showModal({title:'Календарный день',custom_id:'publish:'+id,
+  if(['open','date','run','publish','publishDate'].includes(action)) return reply('Меню устарело. Используйте /summary.')
+  if(action==='hereDate') return i.showModal({title:'Календарный день',custom_id:'here:'+id,
     components:[row({type:4,style:1,custom_id:'day',label:'Дата в формате ДД.ММ.ГГГГ',placeholder:'15.04.2026',required:true})]})
-  if(action!=='publish') return
+  if(action!=='here') return
   let range
   try {range=period(value || i.fields.getTextInputValue('day'),zone)}
   catch {return reply('Укажите существующую дату с 2015 года по сегодня в формате ДД.ММ.ГГГГ.')}
   const scope=[id,value || range[0].toISODate(),zone]
-  const jobKey=JSON.stringify(scope)
-  if(publishing.has(jobKey)) return reply('Сводка за этот период уже готовится в выбранном канале.')
+  const destination=i.channelId
+  const jobKey=JSON.stringify([destination,scope])
+  if(publishing.has(jobKey)) return reply('Сводка за этот период уже готовится в этом чате.')
   if(active.has(i.user.id)) return reply('Дождитесь предыдущего пересказа.')
   if(runLimited(i.user.id)) return reply('Между запросами нужно подождать 30 секунд.')
   active.add(i.user.id)
@@ -114,17 +117,19 @@ async function handle(i) {
   try {
     await i.deferReply({flags:privateFlags})
     const check=async()=>{
-      const c=await i.guild.channels.fetch(id,{force:true})
+      const source=await i.guild.channels.fetch(id,{force:true})
+      const target=destination===id?source:await i.guild.channels.fetch(destination,{force:true})
       const member=await i.guild.members.fetch({user:i.user.id,force:true})
-      return canPublish(c,member,i.guild.members.me)?c:null
+      const bot=i.guild.members.me
+      if(!accessible(source,member,bot) || !canPublish(target,member,bot))
+        throw Object.assign(Error('access'),{notice:'Публикация отменена. Вам и боту нужен доступ к истории исходного канала и право писать в чате вызова.'})
+      return {source,target}
     }
-    const denied='Публикация отменена. Вам и боту нужны права на чтение истории и отправку сообщений в этом канале.'
-    const channel=await check()
-    if(!channel) return i.editReply(denied)
-    const {rows,refs,ids}=await collect(channel,...range)
+    const {source}=await check()
+    const {rows,refs,ids}=await collect(source,...range)
     if(!rows.length) return i.editReply('За этот период сообщений участников нет.')
     const archive=!value && range[1].equals(range[0].plus({days:1}))
-    const header='**<#'+id+'>** · '+range.map(d=>d.toFormat('dd.MM.yyyy HH:mm')).join(' — ')+' ('+zone+')'
+    const header='**Сводка из <#'+id+'>** · '+range.map(d=>d.toFormat('dd.MM.yyyy HH:mm')).join(' — ')+' ('+zone+')'
     const progress=async until=>{
       const text='Готово частей — '+posted.length+'. Жду доступную квоту Groq. Продолжу автоматически <t:'+Math.ceil(until/1000)+':R>.'
       await i.editReply(text).catch(()=>{})
@@ -132,10 +137,9 @@ async function handle(i) {
     await publishBatches({scope,rows,refs,ids,archive,
       generate:data=>ask(data,{deadline,onWait:progress}),
       publish:async({summary,number,total,deliveryKey})=>{
-        const target=await check()
-        if(!target) throw Object.assign(Error('access'),{notice:denied})
+        const {target}=await check()
         const suffix=total===1?'':' · Часть '+number
-        const result=await deliver(target,deliveryKey,()=>target.send({
+        const result=await deliver(target,destination+':'+deliveryKey,()=>target.send({
           content:header+suffix+'\n'+summary,flags:MessageFlags.SuppressEmbeds,allowedMentions:{parse:[]}
         }))
         posted.push(result)
@@ -146,7 +150,7 @@ async function handle(i) {
       posted.length===1?'Сводка опубликована.':'Всего частей — '+posted.length+', новых — '+(posted.length-reused)+'.'
     const links=posted.map((p,n)=>'['+(posted.length===1?'Перейти к пересказу':'Часть '+(n+1))+']('+p.url+')').join(' · ')
     const shortLinks='[Начало]('+posted[0].url+') · [Последняя часть]('+posted.at(-1).url+')'
-    await i.editReply({content:label+' <#'+id+'> · '+(links.length<1800?links:shortLinks),
+    await i.editReply({content:label+' <#'+destination+'> · '+(links.length<1800?links:shortLinks),
       flags:MessageFlags.SuppressEmbeds})
   } catch(e) {
     if(posted.length) e.notice='Опубликовано частей — '+posted.length+'. [Начало сводки]('+posted[0].url+'). Остальное не отправлено. '+failure(e)

@@ -125,8 +125,8 @@ test('actual quota headers, local usage, retry time and expiry',()=>{
   db.close()
 })
 
-import {Client, Events, MessageFlags, GuildApplicationCommandManager} from 'discord.js'
-test('Slash commands, private menu, publication in source channel only, cache and /limits',async t=>{
+import {Client, Events, MessageFlags, PermissionFlagsBits, GuildApplicationCommandManager} from 'discord.js'
+test('Slash commands, private menu, publication only where invoked, cache and /limits',async t=>{
   let client,requests=0
   const original={DISCORD_TOKEN:process.env.DISCORD_TOKEN,GROQ_API_KEY:process.env.GROQ_API_KEY}
   for(const name of Object.keys(original)) process.env[name]='offline'
@@ -176,25 +176,35 @@ test('Slash commands, private menu, publication in source channel only, cache an
   const link='https://discord.com/channels/1/2/3'
   const entry={id:'3',createdTimestamp:Date.now()-10000,content:'https://youtu.be/abcd1234',author:{username:'UserA'},url:link,attachments:new Map()}
   const posts=[]
-  const channel={id:'2',type:0,name:'chat',
-    send:async payload=>{posts.push(payload);return {id:'7',url:'https://discord.com/channels/1/2/7'}},
-    permissionsFor:actor=>({has:p=>Array.isArray(p) || actor.id!=='7'}),messages:{fetch:async opt=>opt.message?{id:'7',url:'https://discord.com/channels/1/2/7'}:new Map([['3',entry]])}}
+  const channel={id:'2',type:0,name:'chat',permissionsFor:()=>({has:p=>Array.isArray(p)}),
+    messages:{fetch:async()=>new Map([['3',entry]])},
+    send:async()=>assert.fail('wrong destination')}
   const member={id:'4'}
-  const readOnly={...channel,id:'8',permissionsFor:()=>({has:p=>Array.isArray(p)})}
-  const cache=new Map([['2',channel],['8',readOnly]])
+  const hidden={...channel,id:'8',permissionsFor:()=>({has:()=>false})}
+  const cache=new Map([['2',channel],['8',hidden]])
+  const otherPosts=[]
+  for(const [id,list] of [['9',posts],['10',otherPosts]]) {
+    const sent={id:'7',url:'https://discord.com/channels/1/'+id+'/7'}
+    const thread=id==='10'
+    const send=thread?PermissionFlagsBits.SendMessagesInThreads:PermissionFlagsBits.SendMessages
+    cache.set(id,{id,type:thread?11:0,isThread:()=>thread,isSendable:()=>true,
+      permissionsFor:actor=>({has:p=>actor.id!=='7' && p===(PermissionFlagsBits.ViewChannel|send)}),
+      send:async payload=>{list.push(payload);return sent},
+      messages:{fetch:async opt=>{assert.equal(opt.message,'7');assert.ok(list.length);return sent}}})
+  }
   const guild={channels:{cache,fetch:async id=>cache.get(id)},members:{me:{},fetch:async({user})=>({id:user})}}
   async function cmd(commandName) {
     let answer,flags
-    await click({guild,member,user:member,commandName,inCachedGuild:()=>true,isChatInputCommand:()=>true,
+    await click({guild,member,user:member,commandName,channelId:'9',inCachedGuild:()=>true,isChatInputCommand:()=>true,
       deferReply:async body=>{flags=body.flags},editReply:async body=>{answer=body},
       reply:async body=>{answer=body;flags=body.flags}})
     return {answer,flags}
   }
-  async function press(customId,user=member) {
+  async function press(customId,user=member,channelId='9') {
     const flags=[]
     let answer
     const respond=async body=>{answer=body}
-    await click({customId,user,guild,member,isChatInputCommand:()=>false,channelId:'9',values:['2'],inCachedGuild:()=>true,
+    await click({customId,user,guild,member,isChatInputCommand:()=>false,channelId,values:['2'],inCachedGuild:()=>true,
       isButton:()=>customId!=='select',isStringSelectMenu:()=>customId==='select',
       reply:respond,editReply:respond,update:respond,showModal:respond,
       deferReply:async function(body){this.deferred=true;flags.push(body.flags)}})
@@ -206,12 +216,15 @@ test('Slash commands, private menu, publication in source channel only, cache an
   assert.match((await cmd('summary')).answer.content,/10 секунд/)
   const select=menu.components[0].components[0]
   assert.deepEqual(select.options.map(o=>o.value),['2'])
-  const buttons=(await press(select.custom_id)).components[0].components
-  assert.equal((await press(buttons[2].custom_id)).custom_id,'publish:2')
+  const periodMenu=await press(select.custom_id)
+  assert.match(periodMenu.content,/<#2>.*<#9>/)
+  const buttons=periodMenu.components[0].components
+  assert.equal((await press(buttons[2].custom_id)).custom_id,'here:2')
+  assert.match((await press('publish:2:24')).content,/устарело/)
   assert.match((await press('run:2:24')).content,/устарело/)
   assert.match((await press('date:2')).content,/устарело/)
   const confirmation=await press(buttons[0].custom_id)
-  assert.match(confirmation.content,/discord\.com\/channels\/1\/2\/7/)
+  assert.match(confirmation.content,/discord\.com\/channels\/1\/9\/7/)
   assert.doesNotMatch(confirmation.content,/UserA/)
   assert.equal(posts.length,1)
   const summary=posts[0]
@@ -224,9 +237,15 @@ test('Slash commands, private menu, publication in source channel only, cache an
   assert.equal(summary.flags,MessageFlags.SuppressEmbeds)
   const reused=await press(buttons[0].custom_id,{id:'5'})
   assert.match(reused.content,/уже есть/)
-  assert.match(reused.content,/discord\.com\/channels\/1\/2\/7/)
+  assert.match(reused.content,/discord\.com\/channels\/1\/9\/7/)
   assert.equal(posts.length,1)
-  const blocked=await press('publish:8:24',{id:'6'})
+  const elsewhere=await press(buttons[0].custom_id,{id:'11'},'10')
+  assert.match(elsewhere.content,/channels\/1\/10\/7/)
+  assert.equal(otherPosts.length,1)
+  assert.equal(posts.length,1)
+  assert.ok(otherPosts[0].content.includes(link))
+  assert.equal(requests,1)
+  const blocked=(await press('here:8:24',{id:'6'})).content
   assert.match(blocked,/Публикация отменена/)
   const fetchHistory=channel.messages.fetch
   let revoked=false
@@ -490,4 +509,29 @@ test('invalid sources are neither published nor cached',async t=>{
   const run=generate=>publishBatches({scope:['invalid'],store,rows:[record(1)],refs:refsFor(1),generate,publish:async p=>assert.equal(p.summary,bullet('ok',0))})
   await assert.rejects(run(async()=>points('bad',0)),/sources/)
   await run(async()=>points('ok'))
+})
+
+test('sort reversed model output chronologically including exact cache hits',async t=>{
+  const store=openStore(null)
+  t.after(()=>store.close())
+  const msgs=[['2000000000000000200','Later'],['2000000000000000100','Earlier']].map(([id,name])=>({
+    id,author:{username:name},content:'hello',createdTimestamp:now.toMillis()-100,attachments:new Map(),
+    url:'https://discord.com/channels/1/2/'+id}))
+  const history=await collect({messages:{fetch:async()=>new Map(msgs.map(m=>[m.id,m]))}},now.minus({days:1}),now)
+  let calls=0
+  for(let i=0;i<2;i++) {
+    let output
+    await publishBatches({...history,scope:['chronology'],store,
+      generate:async()=>{
+        calls++
+        return JSON.stringify({points:[
+          {source:2,author:'Later',detail:'ответил'},
+          {source:1,author:'Earlier',detail:'спросил'}
+        ]})
+      },publish:async part=>{output=part.summary}})
+    const lines=output.split('\n')
+    assert.match(lines[0],/Earlier.*2000000000000000100/)
+    assert.match(lines[1],/Later.*2000000000000000200/)
+  }
+  assert.equal(calls,1)
 })

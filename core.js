@@ -139,7 +139,8 @@ function clip(text,n) {
 export function formatPoints(points,group,refs) {
   const entries=[]
   const used=new Set()
-  for(const point of points) {
+  // collect() orders rows by Discord snowflake, and each batch preserves that order.
+  for(const point of [...points].sort((a,b)=>a.source-b.source)) {
     const ref=refs[group[point.source-1].index]
     if(!ref || used.has(ref.url)) continue
     const author=escapeMarkdown(clip(plain(point.author) || 'Участник',32))
