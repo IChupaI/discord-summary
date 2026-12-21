@@ -200,7 +200,8 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   t.mock.method(Client.prototype,'login',async function(){ client=this })
   t.mock.method(globalThis,'fetch',async(url,opts)=>{
     requests++
-    if(requests===3) return throttled('tokens per day (TPD)',600)
+    if(requests===4) return throttled('tokens per day (TPD)',600)
+    if(requests===2) return Response.json({error:{message:'PRIVATE_TEST_CONTENT'}},{status:400})
     const input=JSON.parse(opts.body).messages[1].content
     assert.match(input,/UserA/)
     assert.doesNotMatch(input,/youtu\.be/)
@@ -210,7 +211,7 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   assert.equal(client.listenerCount(Events.MessageCreate),0)
   client.application={id:'123'}
   const log=t.mock.method(console,'log',()=>{})
-  t.mock.method(console,'error',()=>{})
+  const errors=t.mock.method(console,'error',()=>{})
   const registered=[]
   const server={id:'456',client,available:true}
   server.commands=new GuildApplicationCommandManager(server)
@@ -322,13 +323,28 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   assert.match(sent.content,/из кеша/)
   assert.equal(requests,1)
   guild.members.fetch=async()=>member
+  const failed=await press(buttons[1].custom_id,{id:'20'})
+  assert.match(failed.content,/Groq.*HTTP 400/)
+  assert.equal(requests,2)
+  channel.messages.fetch=async()=>{throw new TypeError('PRIVATE_TEST_CONTENT')}
+  const broken=await press(buttons[0].custom_id,{id:'21'})
+  assert.match(broken.content,/чтение канала.*TypeError.*core\.js:\d+/)
+  const logs=errors.mock.calls.map(c=>c.arguments.join(' ')).join('\n')
+  assert.match(logs,/API 400/)
+  assert.match(logs,/чтение канала.*TypeError/)
+  assert.doesNotMatch(logs+failed.content+broken.content,/PRIVATE_TEST_CONTENT|youtu\.be|UserA/)
   channel.messages.fetch=async()=>new Map(['3','4','5','6','7','8'].map(id=>[id,{...entry,id,content:' Тест'.repeat(500)}]))
   const partial=await press(buttons[1].custom_id,{id:'10'})
   assert.equal(posts.length,2)
   assert.match(posts[1].content,/Неполная сводка/)
   assert.match(partial.content,/Опубликовано частей — 1/)
   assert.match(partial.content,/суточный лимит/)
-  assert.equal(requests,3)
+  const id=partial.content.match(/Запрос (№\d+)/)[1]
+  const trace='/summary '+id
+  const lines=log.mock.calls.filter(c=>c.arguments[0]===trace).map(c=>c.arguments[1])
+  assert.deepEqual(lines,['· начало','· завершение'])
+  assert.ok(errors.mock.calls.some(c=>c.arguments[0]===trace && c.arguments[2].includes('API 429')))
+  assert.equal(requests,4)
 })
 
 const record=(n=1000)=>JSON.stringify(['UserA',' Тест'.repeat(n),''])
@@ -375,12 +391,70 @@ test('minute limit retries only the unfinished part after Retry-After',async t=>
   assert.notEqual(calls[0],calls[1])
 })
 test('low remaining tokens causes proactive pause',async t=>{
-  const first=Response.json({choices:[{message:{content:'first'}}]},
+  const first=Response.json({choices:[{message:{content:points('first')}}]},
     {headers:{'x-ratelimit-remaining-tokens':'100','x-ratelimit-reset-tokens':'7.66s'}})
   const {generate,waits}=simulate(t,[first,'second'])
   await generate('a')
   await generate('b')
   assert.deepEqual(waits,[7660])
+})
+test('transient Groq failures retry only the failed batch and preserve the result in cache',async t=>{
+  const store=openStore(null)
+  t.after(()=>store.close())
+  const {generate,calls}=simulate(t,['first',new Response(null,{status:503}),'second'])
+  const posts=[]
+  const run=()=>publishBatches({scope:['temporary'],store,rows:[record(1700),record(1701)],refs:refsFor(2),
+    generate,publish:async part=>posts.push(part.summary)})
+  await run()
+  await run()
+  assert.equal(calls.length,3)
+  assert.equal(calls[1],calls[2])
+  assert.notEqual(calls[0],calls[1])
+  assert.equal(posts[0],[bullet('first',0),bullet('second',1)].join('\n'))
+  assert.equal(posts[1],posts[0])
+})
+test('malformed, incomplete and empty Groq responses have a bounded retry',async t=>{
+  const bad=[
+    Response.json({choices:[]}),
+    Response.json({choices:[{finish_reason:'length'}]}),
+    Response.json({choices:[{message:{content:'{"points":['}}]}),
+    Response.json({choices:[{message:{content:'{"points":[null]}'}}]}),
+    new Response('bad gateway')
+  ]
+  const {calls,generate}=simulate(t,[...bad.flatMap(r=>[r,'ok']),new Response(null,{status:502}),new Response(null,{status:502})])
+  for(const _ of bad) assert.equal(await generate('test'),points('ok'))
+  await assert.rejects(generate('test'),/API 502/)
+  assert.equal(calls.length,2*bad.length+2)
+})
+test('a schema rejection uses the simpler strict schema only once, without disabling citations',async t=>{
+  const store=openStore(null)
+  t.after(()=>store.close())
+  let calls=0
+  t.mock.method(globalThis,'fetch',async(url,opts)=>{
+    const body=JSON.parse(opts.body)
+    const schema=body.response_format.json_schema
+    assert.equal(schema.strict,true)
+    if(++calls===1) {
+      assert.match(body.messages[0].content,/importance/)
+      return Response.json({error:{code:'json_validate_failed'}},{status:400})
+    }
+    assert.doesNotMatch(body.messages[0].content,/importance/)
+    assert.deepEqual(schema.schema.properties.points.items.required,['source','author','detail'])
+    return Response.json({choices:[{message:{content:points('подтвердил встречу')}}]})
+  })
+  const posts=[]
+  await publishBatches({scope:['simple'],rows:[record(1)],refs:refsFor(1),store,
+    generate:data=>ask(data,{store,sleep:async()=>{}}),publish:async part=>posts.push(part.summary)})
+  assert.equal(calls,2)
+  assert.deepEqual(posts,[bullet('подтвердил встречу',0)])
+})
+test('permanent errors and model refusals are not retried',async t=>{
+  const {calls,generate}=simulate(t,[new Response(null,{status:401}),new Response(null,{status:403}),
+    Response.json({choices:[{finish_reason:'content_filter'}]})])
+  await assert.rejects(generate('test'),/API 401/)
+  await assert.rejects(generate('test'),/API 403/)
+  await assert.rejects(generate('test'),/filtered/)
+  assert.equal(calls.length,3)
 })
 test('daily limit retains first post and avoids futile retries',async t=>{
   const {generate,calls,waits}=simulate(t,['one',throttled('tokens per day (TPD)',600)])

@@ -128,15 +128,19 @@ detail — одно короткое предложение до 120 симво�
 source — номер основной реплики события, author — дословный ник из неё. Пример ответа на вопрос о запуске маяка — «предложил включить маяк в полдень после проверки оборудования».
 При наличии previousSummary выбери самое важное с учётом новых сообщений. Сохрани номера и ники прежних пунктов. Новые факты привязывай к новым записям. Для source разрешены только номера из входных записей и previousSummary.`
 
-const responseFormat={type:'json_schema',json_schema:{
-  name:'discord_summary',strict:true,schema:{
-    type:'object',additionalProperties:false,required:['points'],
-    properties:{points:{type:'array',items:{
-      type:'object',additionalProperties:false,required:['source','author','detail','importance'],
-      properties:{source:{type:'integer'},author:{type:'string'},detail:{type:'string'},importance:{type:'integer'}}
-    }}}
-  }
-}}
+function summaryFormat(ranked) {
+  const properties={source:{type:'integer'},author:{type:'string'},detail:{type:'string'}}
+  if(ranked) properties.importance={type:'integer'}
+  const items={type:'object',additionalProperties:false,required:Object.keys(properties),properties}
+  return {type:'json_schema',json_schema:{
+    name:'discord_summary',strict:true,schema:{
+      type:'object',additionalProperties:false,required:['points'],
+      properties:{points:{type:'array',items}}
+    }
+  }}
+}
+const responseFormat=summaryFormat(true)
+const simplePrompt=prompt.replace(/^importance .+\n/m,'')
 
 function plain(text) {
   return clean(text).replaceAll('[ссылка]','').replace(/<[^>]*>|[\r\n]+/g,' ').replace(/\s+/g,' ').trim()
@@ -171,8 +175,7 @@ async function cited(data,group,generate,rows,refs) {
   const points=[]
   let skippedReaction=false
   const seen=new Set()
-  const response=JSON.parse(raw).points
-  if(!Array.isArray(response)) throw Error('sources')
+  const response=parsePoints(raw)
   for(const p of response) {
     const n=p.source
     if(!Number.isInteger(n) || !allowed.has(n) || !group[n-1] || seen.has(n)) continue
@@ -288,13 +291,27 @@ export function batches(rows,limit=budget,starts=new Set()) {
 function quotaError(until,daily=false) {
   return Object.assign(Error('API 429'),{until,daily})
 }
-async function request(data,store) {
+
+function parsePoints(raw) {
+  let points
+  try { points=JSON.parse(raw)?.points } catch { throw Error('invalid-summary') }
+  if(!Array.isArray(points) || points.some(p=>!p || typeof p.detail!=='string' ||
+    typeof p.author!=='string' || !Number.isInteger(p.source))) throw Error('invalid-summary')
+  return points
+}
+
+async function request(data,store,simple=false) {
+  const format=simple?summaryFormat(false):responseFormat
   const res=await fetch('https://api.groq.com/openai/v1/chat/completions',{
     method:'POST',signal:AbortSignal.timeout(60000),
     headers:{Authorization:'Bearer '+process.env.GROQ_API_KEY,'Content-Type':'application/json'},
-    body:JSON.stringify({model,response_format:responseFormat,max_completion_tokens:outputBudget,reasoning_effort:'low',
-      messages:[{role:'system',content:prompt},
+    body:JSON.stringify({model,response_format:format,max_completion_tokens:outputBudget,reasoning_effort:'low',
+      messages:[{role:'system',content:simple?simplePrompt:prompt},
         {role:'user',content:data}]})
+  }).catch(error=>{
+    if(error.name==='TimeoutError' || error.name==='AbortError') throw Error('groq-timeout')
+    if(error instanceof TypeError) throw Error('groq-network')
+    throw error
   })
   if(!res.ok) {
     const info=await res.json().catch(()=>({}))
@@ -310,14 +327,20 @@ async function request(data,store) {
     }
     const next=store.record(res,null,{daily})
     if(res.status===429) throw quotaError(next,daily)
+    if([400,422].includes(res.status) && (info?.error?.code==='json_validate_failed' ||
+      /json[_ ]schema|response_format|failed to generate json/i.test(detail)))
+      throw Error('invalid-summary')
     throw Error('API '+res.status)
   }
-  const payload=await res.json()
-  store.record(res,payload.usage?.total_tokens)
-  const choice=payload.choices[0]
-  if(choice.finish_reason==='length') throw Error('truncated')
-  const result=choice.message.content?.trim()
-  if(!result) throw Error('empty')
+  const payload=await res.json().catch(()=>null)
+  store.record(res,payload?.usage?.total_tokens)
+  const choice=payload?.choices?.[0]
+  if(choice?.finish_reason==='length') throw Error('truncated')
+  if(choice?.finish_reason==='content_filter' || choice?.message?.refusal) throw Error('filtered')
+  const content=choice?.message?.content
+  if(typeof content!=='string' || !content.trim()) throw Error('empty')
+  const result=content.trim()
+  parsePoints(result)
   return result
 }
 
@@ -332,7 +355,7 @@ function exclusive(fn) {
 export async function ask(data,{onWait=async()=>{},deadline=Date.now()+720000,
   sleep=delay,clock=Date.now,store=state,send=request}={}) {
   const needed=tokens(data)+overhead
-  let failures=0
+  let failures=0, retried=false, simple=false
   while(true) {
     const result=await exclusive(async()=>{
       if(clock()>=deadline) throw Error('deadline')
@@ -341,15 +364,22 @@ export async function ask(data,{onWait=async()=>{},deadline=Date.now()+720000,
       const refill=q.tokens!=null && Number(q.tokens)<needed ? q.reset : 0
       const waitUntil=Math.max(q.until || 0,refill || 0)
       if(waitUntil>clock()) return {waitUntil}
-      try {return {text:await send(data,store)}}
+      try {return {text:await send(data,store,simple)}}
       catch(e) {
+        if(!retried && /^(API (408|5\d\d)|groq-timeout|groq-network|empty|truncated|invalid-summary)$/.test(e.message)) {
+          retried=true
+          simple=['empty','truncated','invalid-summary'].includes(e.message)
+          const waitUntil=Math.max(clock()+2000,store.quota().until || 0)
+          if(waitUntil>=deadline) throw e
+          return {waitUntil,transient:true}
+        }
         if(e.message!=='API 429' || e.daily || ++failures>3) throw e
         return {waitUntil:e.until || clock()+60000}
       }
     })
     if(result.text!==undefined) return result.text
     if(result.waitUntil>=deadline) throw quotaError(result.waitUntil)
-    await onWait(result.waitUntil)
+    if(!result.transient) await onWait(result.waitUntil)
     await sleep(Math.max(0,result.waitUntil-clock())+500)
   }
 }
