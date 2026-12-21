@@ -1,1 +1,1 @@
-{"name":"discord-summary","version":"1.0.0","private":true,"type":"module","scripts":{"start":"node --env-file=.env bot.js","test":"node --test"},"dependencies":{"discord.js":"^14.22.1","linkify-it":"^5.0.0","luxon":"^3.7.2","sql.js":"^1.13.0"}}
+{"name":"discord-summary","version":"1.0.0","private":true,"type":"module","scripts":{"start":"node --env-file=.env bot.js","test":"node --test"},"dependencies":{"discord.js":"^14.22.1","gpt-tokenizer":"^3.4.0","linkify-it":"^5.0.0","luxon":"^3.7.2","sql.js":"^1.13.0"}}

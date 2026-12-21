@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {DateTime} from 'luxon'
-import {period,collect,accessible,summarize,clean} from './core.js'
+import {period,collect,accessible,batches,publishBatches,clean} from './core.js'
 const now=DateTime.fromISO('2026-04-04T12:00Z')
 test('24/48 hours',()=>{
   for(const n of [24,48]){
@@ -31,11 +31,6 @@ test('pagination, attachments, inclusive start, skip bots',async()=>{
   assert.equal(rows.length,100)
   assert.deepEqual(refs.map(r=>r.url),['discord/1','discord/2'])
   assert.ok(!rows.join('').includes('example.com'))
-})
-test('long summaries',async()=>{
-  let calls=0
-  await summarize(['a'.repeat(15000),'b'.repeat(15000)],async()=>String(++calls))
-  assert.equal(calls,3)
 })
 test('server nickname and media without captions',async()=>{
   const data=['https://youtu.be/abcd1234',''].map((content,id)=>[id,{
@@ -139,6 +134,7 @@ test('Slash commands, private menu, publication in source channel only, cache an
   t.mock.method(Client.prototype,'login',async function(){ client=this })
   t.mock.method(globalThis,'fetch',async(url,opts)=>{
     requests++
+    if(requests===3) return throttled('tokens per day (TPD)',600)
     const input=JSON.parse(opts.body).messages[1].content
     assert.match(input,/UserA/)
     assert.doesNotMatch(input,/youtu\.be/)
@@ -148,6 +144,7 @@ test('Slash commands, private menu, publication in source channel only, cache an
   assert.equal(client.listenerCount(Events.MessageCreate),0)
   client.application={id:'123'}
   const log=t.mock.method(console,'log',()=>{})
+  t.mock.method(console,'error',()=>{})
   const registered=[]
   const server={id:'456',client,available:true}
   server.commands=new GuildApplicationCommandManager(server)
@@ -194,7 +191,7 @@ test('Slash commands, private menu, publication in source channel only, cache an
     await click({customId,user,guild,member,isChatInputCommand:()=>false,channelId:'9',values:['2'],inCachedGuild:()=>true,
       isButton:()=>customId!=='select',isStringSelectMenu:()=>customId==='select',
       reply:respond,editReply:respond,update:respond,showModal:respond,
-      deferReply:async body=>{flags.push(body.flags)}})
+      deferReply:async function(body){this.deferred=true;flags.push(body.flags)}})
     if(flags.length) assert.deepEqual(flags,[MessageFlags.Ephemeral])
     return answer
   }
@@ -227,11 +224,98 @@ test('Slash commands, private menu, publication in source channel only, cache an
   let revoked=false
   channel.messages.fetch=async()=>{revoked=true;return fetchHistory()}
   guild.members.fetch=async()=>({id:revoked?'7':'5'})
-  assert.match(await press(buttons[0].custom_id,{id:'7'}),/Публикация отменена/)
+  assert.match((await press(buttons[0].custom_id,{id:'7'})).content,/Публикация отменена/)
   assert.ok(revoked)
   assert.equal(posts.length,2)
   const {answer:sent,flags:limitFlags}=await cmd('limits')
   assert.equal(limitFlags,undefined)
   assert.match(sent.content,/из кеша/)
   assert.equal(requests,1)
+  guild.members.fetch=async()=>member
+  channel.messages.fetch=async()=>new Map(['3','4','5','6','7','8'].map(id=>[id,{...entry,id,content:' Тест'.repeat(500)}]))
+  const partial=await press(buttons[1].custom_id,{id:'10'})
+  assert.equal(posts.length,3)
+  assert.match(posts[2].content,/Часть 1/)
+  assert.match(partial.content,/Опубликовано частей — 1/)
+  assert.match(partial.content,/суточный лимит/)
+  assert.equal(requests,3)
+})
+
+const record=(n=1000)=>JSON.stringify(['UserA',' Тест'.repeat(n),''])
+function simulate(t,responses) {
+  let now=1000000
+  const store=openStore(null,()=>now)
+  t.after(()=>store.close())
+  const calls=[],waits=[]
+  t.mock.method(globalThis,'fetch',async(url,opts)=>{
+    const data=JSON.parse(opts.body).messages[1].content
+    calls.push(data)
+    assert.ok(responses.length,'no unexpected Groq requests')
+    const reply=responses.shift()
+    return typeof reply==='string'?Response.json({choices:[{message:{content:reply}}],usage:{total_tokens:500}}):reply
+  })
+  const generate=data=>ask(data,{clock:()=>now,deadline:1720000,store,
+    onWait:async until=>waits.push(until-now),sleep:async ms=>{now+=ms}})
+  return {generate,calls,waits}
+}
+function throttled(message,seconds) {
+  return Response.json({error:{message}},{status:429,headers:{'retry-after':String(seconds)}})
+}
+test('20k input: each part delivered before the next request, without a merge call',async t=>{
+  const rows=Array.from({length:20},()=>record(500))
+  const {generate,calls}=simulate(t,['one','two','three','four'])
+  const posts=[]
+  await publishBatches({scope:['long'],rows,refs:[{index:5,url:'link'}],generate,publish:async part=>{
+    posts.push(part)
+    assert.equal(posts.length,calls.length)
+  }})
+  assert.deepEqual(posts.map(p=>p.summary),['one','two','three','four'])
+  assert.deepEqual(posts.map(p=>p.refs.length),[0,1,0,0])
+  assert.deepEqual(calls.flatMap(call=>call.split('\n')),rows)
+  await publishBatches({scope:['long'],rows,refs:[],generate,publish:async()=>{}})
+  assert.equal(calls.length,4)
+})
+test('minute limit retries only the unfinished part after Retry-After',async t=>{
+  const {generate,calls,waits}=simulate(t,['one',throttled('tokens per minute (TPM)',12),'two'])
+  const parts=[]
+  await publishBatches({scope:['retry'],rows:[record(1700),record(1701)],refs:[],generate,
+    publish:async p=>{parts.push(p.summary);assert.equal(calls.length,parts.length===1?1:3)}})
+  assert.deepEqual(parts,['one','two'])
+  assert.deepEqual(waits,[12000])
+  assert.equal(calls[1],calls[2])
+  assert.notEqual(calls[0],calls[1])
+})
+test('low remaining tokens causes proactive pause',async t=>{
+  const first=Response.json({choices:[{message:{content:'first'}}]},
+    {headers:{'x-ratelimit-remaining-tokens':'100','x-ratelimit-reset-tokens':'7.66s'}})
+  const {generate,waits}=simulate(t,[first,'second'])
+  await generate('a')
+  await generate('b')
+  assert.deepEqual(waits,[7660])
+})
+test('daily limit retains first post and avoids futile retries',async t=>{
+  const {generate,calls,waits}=simulate(t,['one',throttled('tokens per day (TPD)',600)])
+  const posts=[]
+  await assert.rejects(publishBatches({scope:['daily'],rows:[record(1600),record(1601)],refs:[],generate,
+    publish:async p=>posts.push(p.summary)}),e=>e.daily && e.until===1600000)
+  assert.deepEqual(posts,['one'])
+  assert.equal(calls.length,2)
+  assert.deepEqual(waits,[])
+})
+test('oversize requests split again and keep links in the correct part',async t=>{
+  const {generate,calls}=simulate(t,[new Response(null,{status:413}),'one','two'])
+  const posts=[]
+  await publishBatches({scope:['oversize'],rows:[record(1),record(2)],refs:[{index:1,url:'url'}],
+    generate,publish:async p=>posts.push(p)})
+  assert.deepEqual(calls,[record(1)+'\n'+record(2),record(1),record(2)])
+  assert.deepEqual(posts.map(p=>p.refs.length),[0,1])
+  const text='🚀 пример'.repeat(90)
+  const split=batches([JSON.stringify(['A',text,'видео'])],100).flat()
+  assert.ok(split.length>1)
+  assert.equal(split.map(p=>JSON.parse(p.row)[1]).join(''),text)
+})
+test('rate limit retries have a hard stop',async t=>{
+  const {generate,waits}=simulate(t,Array.from({length:4},()=>throttled('TPM',1)))
+  await assert.rejects(generate('data'),/429/)
+  assert.equal(waits.length,3)
 })

@@ -26,20 +26,23 @@ export function openStore(file,clock=Date.now) {
     db.run('INSERT INTO events VALUES(?,?,?)',[clock(),kind,tokens])
     save()
   }
-  function record(res,tokens) {
+  function record(res,tokens,{daily=false,oversize=false}={}) {
     const h=res.headers
     const get=k=>h.get('x-ratelimit-'+k)
     const retry=Number(h.get('retry-after'))
+    const durations=[...(get('reset-tokens') || '').matchAll(/([\d.]+)(ms|s|m|h)/g)]
+    const ms=durations.reduce((sum,[,n,unit])=>sum+Number(n)*({ms:1,s:1000,m:60000,h:3600000})[unit],0)
+    const reset=clock()+(ms>0?Math.ceil(ms):60000)
     const q={requests:get('remaining-requests'),total:get('limit-requests'),
       tokens:get('remaining-tokens'),minute:get('limit-tokens'),
-      until:res.status===429 && retry>0?clock()+Math.ceil(retry)*1000:0}
+      reset,daily,until:res.status===429 && !oversize?(retry>0?clock()+Math.ceil(retry)*1000:daily?0:reset):0}
     db.run('INSERT OR REPLACE INTO quota VALUES(1,?,?)',[clock(),JSON.stringify(q)])
     event(res.ok?'api':'error',tokens)
     return q.until
   }
-  function until() {
+  function quota() {
     const [data]=one('SELECT data FROM quota')
-    return data?JSON.parse(data).until:0
+    return data?JSON.parse(data):{}
   }
   function report() {
     const [t,data]=one('SELECT t,data FROM quota')
@@ -58,10 +61,10 @@ export function openStore(file,clock=Date.now) {
     const cap=Number(process.env.GROQ_TPD || 200000)
     lines.push('**Этот бот за последние 24 часа**','Успешных запросов — '+calls+' · ошибок — '+errors,
       'Учтено токенов — '+tokens+' · ориентир на сутки — '+cap,
-      'Новых и обновлённых сводок — '+summaries+' · из кеша — '+hits)
+      'Новых и обновлённых частей сводок — '+summaries+' · из кеша — '+hits)
     if(summaries && tokens && !missing && q.requests!=null) {
       const remaining=Math.max(0,Math.floor(Math.min((cap-tokens)*summaries/tokens,Number(q.requests)*summaries/calls)))
-      lines.push('По среднему расходу осталось примерно '+remaining+' генераций. Другие приложения и восстановление квоты не учтены.')
+      lines.push('По среднему расходу осталось примерно '+remaining+' частей сводок. Другие приложения и восстановление квоты не учтены.')
     }
     return lines.join('\n')
   }
@@ -85,6 +88,6 @@ export function openStore(file,clock=Date.now) {
     return job
   }
   save()
-  return {cached,record,report,until,close:()=>db.close()}
+  return {cached,record,report,quota,until:()=>quota().until || 0,close:()=>db.close()}
 }
 export const state=openStore(process.argv[1]?.endsWith('.test.js')?null:join(process.env.STATE_DIRECTORY || '.', 'summary.sqlite'))

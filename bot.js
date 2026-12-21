@@ -1,6 +1,6 @@
 import {state} from './state.js'
 import { Client, ApplicationCommandType, GatewayIntentBits as G, Events, MessageFlags, PermissionFlagsBits as P, AttachmentBuilder } from 'discord.js'
-import { accessible, collect, period, cachedSummary, cooldown } from './core.js'
+import { accessible, collect, period, ask, publishBatches, cooldown } from './core.js'
 
 const zone=process.env.TIME_ZONE || 'Europe/Moscow'
 period('24',zone)
@@ -10,6 +10,35 @@ const row=(...components)=>({type:1,components})
 const button=(custom_id,label)=>({type:2,style:1,custom_id,label})
 const privateFlags=MessageFlags.Ephemeral
 const active=new Set()
+const publishing=new Set()
+
+function formatPart(header,summary,refs) {
+  let content=header+'\n'+summary
+  const files=[]
+  if(refs.length) {
+    content+='\n\n**Сообщения со ссылками и вложениями ('+refs.length+')**'
+    const list=refs.map(({label,url})=>label+' · <'+url+'>').join('\n')
+    if(content.length+list.length<1999) content+='\n'+list
+    else {
+      content+='\nПолный список в файле.'
+      files.push(new AttachmentBuilder(Buffer.from(refs.map(({label,url})=>label+' '+url).join('\r\n')),{name:'discord-links.txt'}))
+    }
+  }
+  return {content,files,flags:MessageFlags.SuppressEmbeds,allowedMentions:{parse:[]}}
+}
+
+function failure(e) {
+  if(e.notice) return e.notice
+  if(e.code===50013 || e.code===50001) return 'Нет доступа к каналу. Проверьте права бота.'
+  if(e.message==='API 429') {
+    const label=e.daily?'Достигнут суточный лимит Groq.':'Лимит Groq. Автоматическое ожидание завершено.'
+    return label+(e.until>Date.now()?' Повторите <t:'+Math.ceil(e.until/1000)+':R>.':' Повторите позже.')
+  }
+  if(e.message==='API 401') return 'Администратору нужно проверить GROQ_API_KEY.'
+  if(e.message==='API 413') return 'Groq не принимает даже уменьшенный фрагмент сообщения.'
+  if(e.message==='deadline') return 'Истекло время ожидания. Повторите команду позже.'
+  return 'Не удалось подготовить результат. Проверьте права Discord, ключ и лимиты Groq или попробуйте позже.'
+}
 const menuLimited=cooldown(10000)
 const runLimited=cooldown(30000)
 const commands=[
@@ -87,9 +116,15 @@ async function handle(i) {
   let range
   try {range=period(value || i.fields.getTextInputValue('day'),zone)}
   catch {return reply('Укажите существующую дату с 2015 года по сегодня в формате ДД.ММ.ГГГГ.')}
+  const scope=[id,value || range[0].toISODate(),zone]
+  const jobKey=JSON.stringify(scope)
+  if(publishing.has(jobKey)) return reply('Сводка за этот период уже готовится в выбранном канале.')
   if(active.has(i.user.id)) return reply('Дождитесь предыдущего пересказа.')
   if(runLimited(i.user.id)) return reply('Между запросами нужно подождать 30 секунд.')
   active.add(i.user.id)
+  publishing.add(jobKey)
+  const deadline=Date.now()+720000
+  const posted=[]
   try {
     await i.deferReply({flags:privateFlags})
     const check=async()=>{
@@ -103,35 +138,37 @@ async function handle(i) {
     const {rows,refs}=await collect(channel,...range)
     if(!rows.length && !refs.length) return i.editReply('За этот период сообщений участников нет.')
     const archive=!value && range[1].equals(range[0].plus({days:1}))
-    const scope=[id,value || range[0].toISODate(),zone]
-    const summary=await cachedSummary(scope,rows,undefined,archive)
     const header='**<#'+id+'>** · '+range.map(d=>d.toFormat('dd.MM.yyyy HH:mm')).join(' — ')+' ('+zone+')'
-    let content=header+'\n'+summary
-    const files=[]
-    if(refs.length) {
-      content+='\n\n**Сообщения со ссылками и вложениями ('+refs.length+')**'
-      const list=refs.map(({label,url})=>label+' · <'+url+'>').join('\n')
-      if(content.length+list.length<1999) content+='\n'+list
-      else {
-        content+='\nПолный список в файле.'
-        files.push(new AttachmentBuilder(Buffer.from(refs.map(({label,url})=>label+' '+url).join('\r\n')),{name:'discord-links.txt'}))
-      }
+    const progress=async until=>{
+      const text='Готово частей — '+posted.length+'. Жду доступную квоту Groq. Продолжу автоматически <t:'+Math.ceil(until/1000)+':R>.'
+      await i.editReply(text).catch(()=>{})
     }
-    const target=await check()
-    if(!target) return i.editReply(denied)
-    if(files.length && !target.permissionsFor(i.guild.members.me)?.has(P.AttachFiles))
-      return i.editReply('Боту нужно право «Прикреплять файлы» в выбранном канале для отправки списка ссылок.')
-    const posted=await target.send({content,files,flags:MessageFlags.SuppressEmbeds,
-      allowedMentions:{parse:[]}})
-    await i.editReply({content:'Опубликовано в <#'+id+'> · [Перейти к пересказу]('+posted.url+')',
+    await publishBatches({scope,rows,refs,archive,
+      generate:data=>ask(data,{deadline,onWait:progress}),
+      publish:async({summary,refs,number,total})=>{
+        const target=await check()
+        if(!target) throw Object.assign(Error('access'),{notice:denied})
+        const suffix=total===1?'':' · Часть '+number+(number===total?' (последняя)':'')
+        const payload=formatPart(header+suffix,summary,refs)
+        if(payload.files.length && !target.permissionsFor(i.guild.members.me)?.has(P.AttachFiles))
+          throw Object.assign(Error('files'),{notice:'Боту нужно право «Прикреплять файлы» для списка ссылок.'})
+        const message=await target.send(payload)
+        posted.push(message.url)
+      }
+    })
+    const label=posted.length>1?'Готово частей — '+posted.length+'. Канал':'Опубликовано в'
+    await i.editReply({content:label+' <#'+id+'> · [Перейти к пересказу]('+posted[0]+')',
       flags:MessageFlags.SuppressEmbeds})
-  } finally {active.delete(i.user.id)}
+  } catch(e) {
+    if(posted.length) e.notice='Опубликовано частей — '+posted.length+'. [Начало сводки]('+posted[0]+'). Остальное не отправлено. '+failure(e)
+    throw e
+  } finally {active.delete(i.user.id);publishing.delete(jobKey)}
 }
 client.on(Events.InteractionCreate,i=>{
   if(!i.inCachedGuild() || !(i.isChatInputCommand() || i.isButton() || i.isStringSelectMenu() || i.isModalSubmit())) return
   return handle(i).catch(async e=>{
-    console.error(e.name,e.code || (e.message.startsWith('API ')?e.message:'Ошибка обработки'))
-    const content=e.code===50013 || e.code===50001?'Нет доступа к выбранному каналу. Проверьте права бота.':e.message==='API 429'?(e.until?'Лимит Groq. Повторите <t:'+Math.ceil(e.until/1000)+':R>.':'Лимит Groq. Сервис не сообщил время ожидания.'):e.message==='API 401'?'Администратору нужно проверить GROQ_API_KEY.':'Не удалось подготовить результат. Проверьте права Discord, ключ и лимиты Groq или попробуйте позже.'
+    if(!e.notice) console.error(e.name,e.code || (e.message.startsWith('API ')?e.message:'Ошибка обработки'))
+    const content=failure(e)
     try {
       if(i.deferred || i.replied) await i.editReply({content,components:[]})
       else await i.reply({content,flags:privateFlags})
