@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {DateTime} from 'luxon'
-import {period,minuteWindow,collect,accessible,batches,publishBatches,deliver,clean} from './core.js'
+import {period,hourWindow,collect,accessible,batches,publishBatches,deliver,clean} from './core.js'
 const now=DateTime.fromISO('2026-04-04T12:00Z')
 test('24/48 hours',()=>{
   for(const n of [24,48]){
@@ -9,18 +9,18 @@ test('24/48 hours',()=>{
     assert.equal(b.diff(a,'hours').hours,n)
   }
 })
-test('custom minutes keep exact elapsed time across midnight and the DST transition',()=>{
+test('custom hours keep exact elapsed time across midnight and the DST transition',()=>{
   const end=DateTime.fromISO('2026-03-29T01:10:35.123Z')
-  for(const n of [1,24,48,90,180,1440,2880]) {
-    const [a,b]=period(minuteWindow(String(n)),'Europe/Berlin',end)
+  for(const n of [1,2,3,12,24,25,48]) {
+    const [a,b]=period(hourWindow(String(n)),'Europe/Berlin',end)
     assert.equal(b.toMillis(),end.toMillis())
-    assert.equal(a.toMillis(),end.toMillis()-n*60000)
+    assert.equal(a.toMillis(),end.toMillis()-n*3600000)
   }
-  assert.equal(minuteWindow(' 0045 '),'45m')
-  assert.equal(minuteWindow('1440'),'24')
-  assert.equal(minuteWindow('2880'),'48')
-  for(const input of ['','0','-1','1.5','2e2','0x10','30 мин','2881','99999'])
-    assert.throws(()=>minuteWindow(input),/minutes/)
+  assert.equal(hourWindow(' 03 '),'3')
+  assert.equal(hourWindow('24'),'24')
+  assert.equal(hourWindow('48'),'48')
+  for(const input of ['','0','-1','1.5','2e2','0x10','3 ч','49','99999'])
+    assert.throws(()=>hourWindow(input),/hours/)
 })
 test('date and DST',()=>{
   const [a,b]=period('29.03.2026','Europe/Berlin',now)
@@ -234,15 +234,18 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   const periodMenu=await press(select.custom_id)
   assert.match(periodMenu.content,/<#2>.*<#9>/)
   const buttons=periodMenu.components[0].components
-  assert.deepEqual(buttons.map(b=>b.label),['Последние 24 часа','Своя дата','Последние N минут'])
+  assert.deepEqual(buttons.map(b=>b.label),['Последние 24 часа','Своя дата','Последние N часов'])
   assert.equal((await press(buttons[1].custom_id)).custom_id,'here:2')
   const modal=await press(buttons[2].custom_id)
-  assert.equal(modal.custom_id,'here:2:minutes')
-  assert.equal(modal.components[0].components[0].custom_id,'minutes')
-  const submit=(minutes,id)=>press(modal.custom_id,{id},'9',{minutes})
+  assert.equal(modal.custom_id,'here:2:hours')
+  assert.equal(modal.components[0].components[0].custom_id,'hours')
+  assert.equal(modal.components[0].components[0].max_length,2)
+  assert.match((await press('hereMinutes:2')).content,/устарело/)
+  assert.match((await press('here:2:minutes',member,'9',{minutes:'3'})).content,/устарело/)
+  const submit=(hours,id)=>press(modal.custom_id,{id},'9',{hours})
   const invalid=await submit('0','12')
   assert.equal(invalid.flags,MessageFlags.Ephemeral)
-  assert.match(invalid.content,/от 1 до 2880/)
+  assert.match(invalid.content,/от 1 до 48/)
   assert.equal(requests,0)
   assert.match((await press('publish:2:24')).content,/устарело/)
   assert.match((await press('run:2:24')).content,/устарело/)
@@ -286,22 +289,22 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   assert.match(sent.content,/из кеша/)
   assert.equal(requests,1)
   guild.members.fetch=async()=>member
-  assert.match((await submit('1440','13')).content,/Из кеша/)
+  assert.match((await submit('24','13')).content,/Из кеша/)
   assert.equal(requests,1)
-  const older={...entry,id:'1',content:'outside-window',createdTimestamp:Date.now()-25*60000}
+  const older={...entry,id:'1',content:'outside-window',createdTimestamp:Date.now()-181*60000}
   channel.messages.fetch=async()=>new Map([['1',older],['3',entry]])
-  assert.match((await submit('24','12')).content,/Сводка опубликована/)
+  assert.match((await submit('3','12')).content,/Сводка опубликована/)
   assert.equal(posts.length,2)
-  assert.match(posts[1].content,/24 мин\./)
+  assert.match(posts[1].content,/3 ч\./)
   assert.equal(requests,2)
-  assert.match((await submit('0024','14')).content,/Из кеша/)
+  assert.match((await submit('03','14')).content,/Из кеша/)
   assert.equal(posts.length,2)
   assert.equal(requests,2)
   channel.messages.fetch=async()=>new Map([['1',older]])
   assert.match(await submit('1','15'),/сообщений участников нет/)
   assert.equal(requests,2)
   channel.messages.fetch=async()=>new Map(['3','4','5','6','7','8'].map(id=>[id,{...entry,id,content:' Тест'.repeat(500)}]))
-  const partial=await submit('2880','10')
+  const partial=await submit('48','10')
   assert.equal(posts.length,3)
   assert.match(posts[2].content,/Часть 1/)
   assert.match(partial.content,/Опубликовано частей — 1/)
