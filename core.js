@@ -240,8 +240,7 @@ function formatEntries(points,group,refs,used) {
     const prefix='- '+names.map(name=>'**'+escapeMarkdown(name)+'**').join(', ')+': '
     const line=prefix+emphasize(point.detail,point.highlight)+' · [сообщение]('+ref.url+')'
     const revision=fingerprint(sources.map((source,i)=>source.revision || [source.url,items[i].row]))
-    const label=(names.join(', ')+' — '+point.detail).slice(0,88).replace(/[\uD800-\uDBFF]$/,'')
-    entries.push({line,revision,index:indices[0],context:{label,...contextIds(indices,refs)}})
+    entries.push({line,revision,index:indices[0],context:contextIds(indices,refs)})
     for(const source of sources) used.add(source.url)
   }
   return entries.sort((a,b)=>a.index-b.index)
@@ -489,7 +488,8 @@ export async function publishBatches({scope,rows,refs,ids=[],archive,generate=as
       signal?.throwIfAborted()
       number++
       const summary=page.map(e=>e.line).join('\n')
-      await publish({summary,entries:page,number,multipart:groups.length>1 || chunks.length>1})
+      const more=i+1<groups.length || page!==chunks.at(-1)
+      await publish({summary,entries:page,number,multipart:groups.length>1 || chunks.length>1,more})
     }
   }
 }

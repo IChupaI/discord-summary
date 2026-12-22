@@ -4,7 +4,7 @@ import {mkdtempSync,unlinkSync,rmdirSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {DateTime} from 'luxon'
-import {Client,Events,MessageFlags} from 'discord.js'
+import {Client,Events,MessageFlags,MessagePayload,ComponentType} from 'discord.js'
 import {ask,collect,publishBatches,expandContext} from './core.js'
 import {openStore,state} from './state.js'
 
@@ -103,7 +103,7 @@ test('unread timestamps survive a restart and are separate from expiring context
 
 test('private mode and unread never publish, context verifies permissions and menu ownership',async t=>{
   let client,readable=true,sendable=true
-  const calls=[],publicPosts=[],followups=[]
+  const calls=[],publicPosts=[],followups=[],initialStatus=[]
   process.env.DISCORD_TOKEN='offline'
   process.env.GROQ_API_KEY='offline'
   t.mock.method(Client.prototype,'login',async function(){client=this})
@@ -133,7 +133,13 @@ test('private mode and unread never publish, context verifies permissions and me
       fields:{getTextInputValue:k=>fields[k]},inCachedGuild:()=>true,isChatInputCommand:()=>slash,
       isStringSelectMenu:()=>select,isButton:()=>!select && !fields,isModalSubmit:()=>!!fields,
       deferReply:async function(body){this.deferred=true;flags=body.flags},
-      reply:respond,editReply:respond,update:respond,showModal:respond,followUp:async msg=>followups.push(msg)})
+      reply:respond,editReply:respond,update:respond,showModal:respond,
+      followUp:async msg=>{
+        initialStatus.push(msg.components.at(-1).content)
+        followups.push(msg)
+        return {id:String(followups.length-1)}
+      },
+      webhook:{editMessage:async(id,update)=>{followups[id].components=update.components}}})
     if(flags!==undefined) assert.equal(flags,MessageFlags.Ephemeral)
     return output
   }
@@ -147,32 +153,46 @@ test('private mode and unread never publish, context verifies permissions and me
   const hours=await run(buttons[2].custom_id)
   assert.equal(hours.custom_id,'here:20:hours:private')
   sendable=false
-  const hidden=await run(hours.custom_id,'a',[],{hours:'24'})
-  assert.match(hidden.content,/Demo/)
+  await run(hours.custom_id,'a',[],{hours:'24'})
+  const hidden=followups[0]
+  const payload=new MessagePayload({client},hidden).resolveBody().body
+  assert.ok(payload.flags & MessageFlags.IsComponentsV2)
+  assert.ok(payload.flags & MessageFlags.Ephemeral)
+  assert.equal(payload.content,undefined)
+  const sections=payload.components.filter(c=>c.type===ComponentType.Section)
+  assert.equal(sections.length,2)
+  for(const [index,section] of sections.entries()) {
+    assert.match(section.components[0].content,/Demo.*сообщение.*discord\.com/)
+    assert.equal(section.accessory.type,ComponentType.Button)
+    assert.equal(section.accessory.label,'Добавить контекст')
+    assert.ok(section.accessory.custom_id.endsWith(':'+index))
+  }
   assert.equal(publicPosts.length,0)
-  assert.equal(first(hidden).label,'Добавить контекст')
   assert.equal(calls.length,1)
-  assert.match(await run(first(hidden).custom_id,'b'),/недоступна/)
-  const picker=first(await run(first(hidden).custom_id))
-  assert.equal(picker.options.length,2)
-  const excerpts=await run(picker.custom_id,'a',['1'])
-  assert.match(excerpts.content,/Запуск в полдень/)
+  const contextId=sections[1].accessory.custom_id
+  assert.match(await run(contextId,'b'),/недоступна/)
+  const excerpts=await run(contextId,'a')
+  assert.equal(excerpts.components,undefined)
+  assert.match(excerpts.content,/Запуск в полдень.*\[сообщение\].*102/)
+  assert.match(excerpts.content,/Проверка двигателя.*\[рядом\].*101/)
   assert.deepEqual(excerpts.allowedMentions,{parse:[]})
   readable=false
-  assert.match((await run(picker.custom_id,'a',['1'])).content,/доступ/)
+  assert.match((await run(contextId,'a')).content,/доступ/)
   readable=true
   assert.equal(calls.length,1)
   const unread=first(await run('/unread','b'))
   assert.equal(unread.custom_id,'unreadSelect')
-  assert.match((await run(unread.custom_id,'b')).content,/Demo/)
+  await run(unread.custom_id,'b')
+  assert.match(followups[1].components[1].components[0].content,/Demo/)
   assert.equal(calls.length,1)
   assert.ok(state.lastRead('b','20'))
   assert.equal(publicPosts.length,0)
   sendable=true
   await run('here:20:24','c')
   assert.equal(publicPosts.length,1)
-  assert.equal(first(publicPosts[0]).label,'Добавить контекст')
-  assert.ok(first(await run(first(publicPosts[0]).custom_id,'d')).options.length)
+  const publicButton=publicPosts[0].components[1].accessory
+  assert.equal(publicButton.label,'Добавить контекст')
+  assert.match((await run(publicButton.custom_id,'d')).content,/Проверка двигателя.*\[сообщение\].*101/)
   state.markRead('e','20',entries[1].createdTimestamp)
   await run('unreadSelect','e')
   assert.match(calls.at(-1),/Запуск в полдень/)
@@ -189,9 +209,47 @@ test('private mode and unread never publish, context verifies permissions and me
   assert.equal(state.lastRead('f','20'),last)
   entries.splice(0,entries.length,...[0,1,2].map(n=>message(110+n,' Тест'.repeat(1700+n))))
   await run('here:20:24:private','g')
-  assert.equal(followups.length,2)
+  assert.equal(followups.length,6)
+  assert.match(initialStatus.at(-3),/Готовлю продолжение/)
+  assert.match(initialStatus.at(-2),/Готовлю продолжение/)
+  assert.match(initialStatus.at(-1),/Сводка готова/)
+  assert.equal(followups.at(-3).components.at(-1).type,ComponentType.Section)
+  assert.equal(followups.at(-2).components.at(-1).type,ComponentType.Section)
+  assert.match(followups.at(-1).components.at(-1).content,/Сводка готова/)
   assert.ok(followups.every(m=>(m.flags & MessageFlags.Ephemeral)!==0))
   assert.equal(publicPosts.length,1)
+})
+
+test('public progress finishes on the last visible post even when the remaining batch is empty',async t=>{
+  let client,calls=0
+  const posts=[],edits=[]
+  const source=history([message(501,' Тест'.repeat(1700),9000),message(502,' Тест'.repeat(1701),7000)])
+  const target={id:'40',isSendable:()=>true,isThread:()=>false,permissionsFor:()=>({has:()=>true}),
+    send:async msg=>{
+      posts.push(msg)
+      return {id:'91',url:'link',edit:async update=>edits.push(update)}
+    }}
+  const guild={channels:{fetch:async id=>id==='20'?source:target},members:{me:{},fetch:async()=>({})}}
+  t.mock.method(Client.prototype,'login',async function(){client=this})
+  t.after(async()=>client?.destroy())
+  process.env.DISCORD_TOKEN='offline'
+  process.env.GROQ_API_KEY='offline'
+  t.mock.method(globalThis,'fetch',async()=>{
+    calls++
+    if(calls===2) assert.match(posts[0].components.at(-1).content,/Готовлю продолжение/)
+    const points=calls===1?[{source:1,author:'Demo',detail:'проверил запуск',highlight:'',related:[]}]:[]
+    return Response.json({choices:[{message:{content:JSON.stringify({points})}}]})
+  })
+  await import('./bot.js?empty-tail')
+  const click=client.listeners(Events.InteractionCreate).at(-1)
+  await click({guild,customId:'here:20:hours',channelId:'40',user:{id:'tail'},fields:{getTextInputValue:()=>'7'},
+    inCachedGuild:()=>true,isChatInputCommand:()=>false,isButton:()=>false,isStringSelectMenu:()=>false,
+    isModalSubmit:()=>true,deferReply:async function(){this.deferred=true},editReply:async()=>{}})
+  assert.equal(calls,2)
+  assert.equal(posts.length,1)
+  assert.equal(edits.length,1)
+  assert.match(edits[0].components.at(-1).content,/Сводка готова/)
+  assert.deepEqual(edits[0].components[1],posts[0].components[1])
 })
 
 test('cancelling one subscriber keeps the shared generation alive and caches it',async t=>{
@@ -264,9 +322,10 @@ test('stop button aborts Groq, protects ownership and preserves unread position 
     deferReply:async function(){this.deferred=true},
     editReply:async body=>{
       edits.push(body)
-      const stop=body.components?.flatMap(r=>r.components).find(b=>b.label==='Отменить')
+      const stop=body.components?.flatMap(r=>r.components).find(b=>b?.label==='Отменить')
       if(stop) cancelId=stop.custom_id
-    },followUp:async msg=>notices.push(msg)})
+    },followUp:async msg=>{notices.push(msg);return {id:'1'}},
+    webhook:{editMessage:async(id,update)=>{notices[0].components=update.components}}})
   await waiting
   assert.match(cancelId,/^cancel:/)
   const cancel=async who=>{
@@ -282,10 +341,10 @@ test('stop button aborts Groq, protects ownership and preserves unread position 
   assert.equal(notified,1)
   assert.equal(http.aborted,true)
   assert.equal(calls,2)
-  assert.match(edits.at(-1).content,/проверил запуск/)
-  assert.equal(edits.at(-1).components.length,1)
-  assert.equal(notices[0].flags,MessageFlags.Ephemeral)
-  assert.match(notices[0].content,/остановлена/)
+  assert.match(notices[0].components[1].components[0].content,/проверил запуск/)
+  assert.equal(edits.at(-1).components.length,0)
+  assert.ok(notices[0].flags & MessageFlags.Ephemeral)
+  assert.match(notices[0].components.at(-1).content,/остановлена/)
   assert.equal(state.lastRead(user.id,'70'),bookmark)
   assert.match((await cancel(user)).content,/завершена/)
 })

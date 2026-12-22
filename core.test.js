@@ -282,7 +282,10 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
     const send=thread?PermissionFlagsBits.SendMessagesInThreads:PermissionFlagsBits.SendMessages
     cache.set(id,{id,type:thread?11:0,isThread:()=>thread,isSendable:()=>true,
       permissionsFor:actor=>({has:p=>actor.id!=='7' && p===(PermissionFlagsBits.ViewChannel|send)}),
-      send:async payload=>{list.push(payload);return sent},
+      send:async payload=>{
+        list.push(payload)
+        return {...sent,edit:async update=>{Object.assign(payload,update)}}
+      },
       messages:{fetch:async opt=>{assert.equal(opt.message,'7');assert.ok(list.length);return sent}}})
   }
   const guild={channels:{cache,fetch:async id=>cache.get(id)},members:{me:{},fetch:async({user})=>({id:user})}}
@@ -340,11 +343,13 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   const summary=posts[0]
   assert.deepEqual(summary.allowedMentions,{parse:[]})
   assert.doesNotMatch(menu.content,/UserA/)
-  assert.ok(summary.content.includes('**UserA**: поделился видео. · [сообщение]('+link+')'))
+  assert.equal(summary.content,undefined)
+  const line=summary.components[1].components[0].content
+  assert.ok(line.includes('**UserA**: поделился видео. · [сообщение]('+link+')'))
   assert.equal(summary.files,undefined)
-  assert.ok(summary.content.includes(link))
-  assert.doesNotMatch(summary.content,/youtu\.be/)
-  assert.equal(summary.flags,MessageFlags.SuppressEmbeds)
+  assert.match(summary.components.at(-1).content,/Сводка готова/)
+  assert.doesNotMatch(line,/youtu\.be/)
+  assert.equal(summary.flags,MessageFlags.SuppressEmbeds|MessageFlags.IsComponentsV2)
   const reused=await press(buttons[0].custom_id,{id:'5'})
   assert.match(reused.content,/уже есть/)
   assert.match(reused.content,/Из кеша/)
@@ -356,7 +361,7 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   assert.match(elsewhere.content,/channels\/1\/10\/7/)
   assert.equal(otherPosts.length,1)
   assert.equal(posts.length,1)
-  assert.ok(otherPosts[0].content.includes(link))
+  assert.ok(otherPosts[0].components[1].components[0].content.includes(link))
   assert.equal(requests,1)
   const blocked=(await press('here:8:24',{id:'6'})).content
   assert.match(blocked,/Публикация отменена/)
@@ -384,7 +389,7 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   channel.messages.fetch=async()=>new Map([['1',older],['3',entry]])
   assert.match((await submit('3','12')).content,/Сводка опубликована/)
   assert.equal(posts.length,2)
-  assert.match(posts[1].content,/3 ч\./)
+  assert.match(posts[1].components[0].content,/3 ч\./)
   assert.equal(requests,2)
   assert.match((await submit('03','14')).content,/Из кеша/)
   assert.equal(posts.length,2)
@@ -395,7 +400,8 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   channel.messages.fetch=async()=>new Map(['3','4','5','6','7','8'].map(id=>[id,{...entry,id,content:' Тест'.repeat(500)}]))
   const partial=await submit('12','10')
   assert.equal(posts.length,3)
-  assert.match(posts[2].content,/Часть 1/)
+  assert.match(posts[2].components[0].content,/Часть 1/)
+  assert.match(posts[2].components.at(-1).content,/Сводка неполная/)
   assert.match(partial.content,/Опубликовано частей — 1/)
   assert.match(partial.content,/суточный лимит/)
   assert.equal(requests,4)

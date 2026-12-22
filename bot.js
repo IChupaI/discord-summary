@@ -1,7 +1,7 @@
 import {state,cacheTTL,withCancellation} from './state.js'
 import {randomUUID} from 'node:crypto'
 import {DateTime} from 'luxon'
-import { Client, ApplicationCommandType, GatewayIntentBits as G, Events, MessageFlags, PermissionFlagsBits as P } from 'discord.js'
+import { Client, ComponentType, ApplicationCommandType, GatewayIntentBits as G, Events, MessageFlags, PermissionFlagsBits as P } from 'discord.js'
 import { accessible, collect, expandContext, period, hourWindow, maxHours, ask, publishBatches, deliver, cooldown } from './core.js'
 
 const zone=process.env.TIME_ZONE || 'Europe/Moscow'
@@ -86,26 +86,41 @@ async function sourceAccess(i,id) {
   return {source,member}
 }
 
-function contextButton(i,source,personal,entries) {
+const textBlock=content=>({type:ComponentType.TextDisplay,content})
+const done='✅ Сводка готова.'
+const working='⏳ Готовлю продолжение…'
+const contextControl=(token,n,label='Добавить контекст')=>({
+  type:ComponentType.Button,style:2,label,custom_id:'context:'+token+':'+n
+})
+
+function summaryCard(i,source,personal,heading,entries) {
   const token=randomUUID()
   const data={source,destination:i.channelId,owner:personal?i.user.id:null,items:entries.map(e=>e.context)}
   state.remember('context:'+token,JSON.stringify(data),cacheTTL(true))
-  return [row({type:2,style:2,label:'Добавить контекст',custom_id:'context:'+token})]
+  const sections=entries.map((entry,n)=>({
+    type:ComponentType.Section,components:[textBlock(entry.line)],accessory:contextControl(token,n)
+  }))
+  return status=>({
+    components:[textBlock(heading),...sections,...(status?[textBlock('-# '+status)]:[])],
+    flags:MessageFlags.IsComponentsV2|MessageFlags.SuppressEmbeds,allowedMentions:{parse:[]}
+  })
 }
 
-async function showContext(i,token,selecting) {
+async function showContext(i,token,value) {
   await i.deferReply({flags:privateFlags})
   const saved=state.receipt('context:'+token)
   if(!saved) return i.editReply('Срок действия кнопки истёк. Запросите новую сводку.')
   const {source:id,destination,owner,items}=JSON.parse(saved)
   if(destination!==i.channelId || (owner && owner!==i.user.id)) return i.editReply('Эта сводка недоступна.')
   const {source}=await sourceAccess(i,id)
-  if(!selecting && items.length>1) {
-    const options=items.map((item,n)=>({label:(n+1)+'. '+item.label,value:String(n)}))
-    return i.editReply({content:'Выберите пункт сводки. Подробности увидите только вы.',
-      components:[row({type:3,custom_id:'expand:'+token,placeholder:'Выберите пункт',options})]})
+  // Older posts had a single button without an item number.
+  if(value===undefined && items.length>1) {
+    const buttons=items.map((_,n)=>contextControl(token,n,'Пункт '+(n+1)))
+    const components=[]
+    while(buttons.length) components.push(row(...buttons.splice(0,5)))
+    return i.editReply({content:'Выберите номер пункта старой сводки.',components})
   }
-  const index=selecting?Number(i.values[0]):0
+  const index=value===undefined?0:Number(value)
   if(!Number.isInteger(index) || !items[index]) return i.editReply('Пункт недоступен.')
   const content=await expandContext(source,items[index])
   await sourceAccess(i,id)
@@ -130,7 +145,8 @@ async function handle(i) {
     job.controller.abort()
     return i.deferUpdate()
   }
-  if(action==='context' || action==='expand') return showContext(i,id,action==='expand')
+  if(action==='context') return showContext(i,id,value)
+  if(action==='expand') return showContext(i,id,i.values[0])
   const unread=slash?i.commandName==='unread':action==='unreadSelect' || (action==='page' && value==='unread')
   const pageMode=unread?':unread':''
   if(action==='summary' || action==='page') {
@@ -194,7 +210,16 @@ async function handle(i) {
   publishing.add(jobKey)
   const deadline=Date.now()+720000
   const posted=[]
-  let requested=false,privatePosts=0,firstPrivate
+  let requested=false,privatePosts=0
+  // Only the most recent new post has a live status. Cached posts are never edited.
+  let pendingStatus
+  async function finishStatus(text) {
+    const update=pendingStatus
+    pendingStatus=undefined
+    if(!update) return
+    try {await update(text)}
+    catch(e) {console.error('Не удалось обновить статус сводки',e.code || e.name)}
+  }
   try {
     await i.deferReply({flags:privateFlags})
     await i.editReply({content:'Читаю сообщения и готовлю сводку…',components:[cancel]})
@@ -221,8 +246,8 @@ async function handle(i) {
     const duration=value==='hours'?' · '+windowKey+' ч.':''
     const header='**Сводка из <#'+id+'>**'+duration+' · '+range.map(d=>d.toFormat('dd.MM.yyyy HH:mm')).join(' — ')+' ('+zone+')'
     const progress=async until=>{
-      if(privatePosts || signal.aborted) return
-      const text='Готово частей — '+posted.length+'. Жду доступную квоту Groq. Продолжу автоматически <t:'+Math.ceil(until/1000)+':R>.'
+      if(signal.aborted) return
+      const text='Готово частей — '+(privatePosts || posted.length)+'. Жду доступную квоту Groq. Продолжу автоматически <t:'+Math.ceil(until/1000)+':R>.'
       await i.editReply({content:text}).catch(()=>{})
     }
     await publishBatches({scope,rows,refs,ids,archive,signal,
@@ -230,32 +255,41 @@ async function handle(i) {
         requested=true
         return ask(data,{deadline,onWait:progress,signal:options.signal})
       },
-      publish:async({entries,number,multipart})=>{
+      publish:async({entries,number,multipart,more})=>{
         const {target}=await check()
         signal.throwIfAborted()
-        const body=(text,added,selected)=>{
+        const send=async(added,selected)=>{
           const suffix=(added?' · Дополнение':'')+(multipart?' · Часть '+number:'')
-          return {content:header+suffix+'\n'+text,components:contextButton(i,id,personal,selected),
-            flags:MessageFlags.SuppressEmbeds,allowedMentions:{parse:[]}}
+          const card=summaryCard(i,id,personal,header+suffix,selected)
+          const body=card(more?working:done)
+          const message=personal
+            ? await i.followUp({...body,flags:privateFlags|body.flags})
+            : await target.send(body)
+          // Wait until the next part actually exists before clearing the previous indicator.
+          await finishStatus('')
+          if(more) pendingStatus=status=>personal
+            ? i.webhook.editMessage(message.id,card(status))
+            : message.edit(card(status))
+          return message
         }
         if(personal) {
-          const message=body(entries.map(e=>e.line).join('\n'),false,entries)
-          if(!privatePosts) {
-            await i.editReply({...message,components:[...message.components,cancel]})
-            firstPrivate=message
-          } else await i.followUp({...message,flags:privateFlags|MessageFlags.SuppressEmbeds})
+          await send(false,entries)
           privatePosts++
           return
         }
-        const results=await deliver(target,entries,(text,added,selected)=>target.send(body(text,added,selected)),state,signal)
+        const results=await deliver(target,entries,(_,added,selected)=>send(added,selected),state,signal)
         for(const result of results) {
           if(!posted.some(p=>p.url===result.url)) posted.push(result)
         }
+        if(more && results.every(result=>result.reused) && !signal.aborted)
+          await i.editReply({content:'Часть '+number+' уже опубликована. '+working}).catch(()=>{})
       }
     })
     signal.throwIfAborted()
+    // The remaining batches may have been empty or already published.
+    await finishStatus(done)
     if(privatePosts) {
-      await i.editReply(firstPrivate)
+      await i.editReply({content:'Сводка готова. Частей — '+privatePosts+'.',components:[]})
       signal.throwIfAborted()
       mark()
       return
@@ -273,9 +307,9 @@ async function handle(i) {
   } catch(e) {
     const cancelled=signal.aborted
     const stopped='Генерация остановлена. Уже отправленные части останутся доступны.'
+    await finishStatus(cancelled?'⏹ Генерация остановлена.':'⚠️ Сводка неполная. Продолжение не удалось подготовить.')
     if(privatePosts) {
-      await i.editReply(firstPrivate)
-      await i.followUp({content:cancelled?stopped:'Готово частей — '+privatePosts+'. '+failure(e),flags:privateFlags})
+      await i.editReply({content:cancelled?stopped:'Готово частей — '+privatePosts+'. '+failure(e),components:[]})
       return
     }
     if(cancelled) return await i.editReply({content:posted.length?stopped:'Генерация отменена.',components:[]})
