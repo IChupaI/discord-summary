@@ -313,7 +313,11 @@ test('Slash commands, private menu, publication only where invoked, cache and /l
   assert.match((await cmd('summary')).answer.content,/10 секунд/)
   const select=menu.components[0].components[0]
   assert.deepEqual(select.options.map(o=>o.value),['2'])
-  const periodMenu=await press(select.custom_id)
+  assert.match(menu.content,/сводку увидите только вы/)
+  const personalMenu=await press(select.custom_id)
+  assert.match(personalMenu.content,/только вам/)
+  assert.equal(personalMenu.components[0].components[0].custom_id,'here:2:24:private')
+  const periodMenu=await press(personalMenu.components[1].components[0].custom_id)
   assert.match(periodMenu.content,/<#2>.*<#9>/)
   const buttons=periodMenu.components[0].components
   assert.deepEqual(buttons.map(b=>b.label),['Последние 24 часа','Своя дата','Последние N часов'])

@@ -144,9 +144,8 @@ test('private mode and unread never publish, context verifies permissions and me
     return output
   }
   const first=(menu,n=0)=>menu.components[n].components[0]
-  const menu=await run('select')
-  assert.equal(first(menu,1).label,'Только для меня')
-  const privateMenu=await run(first(menu,1).custom_id)
+  const privateMenu=await run('select')
+  assert.equal(first(privateMenu,1).label,'Опубликовать в чате')
   assert.match(privateMenu.content,/только вам/)
   const buttons=privateMenu.components[0].components
   assert.equal((await run(buttons[1].custom_id)).custom_id,'here:20::private')
@@ -188,8 +187,14 @@ test('private mode and unread never publish, context verifies permissions and me
   assert.ok(state.lastRead('b','20'))
   assert.equal(publicPosts.length,0)
   sendable=true
-  await run('here:20:24','c')
+  const initial=await run('select','c')
+  const shared=await run(first(initial,1).custom_id,'c')
+  assert.equal(first(shared,1).label,'Только для меня')
+  assert.deepEqual(await run(first(shared,1).custom_id,'c'),initial)
+  const confirmed=await run(first(initial,1).custom_id,'c')
+  await run(first(confirmed).custom_id,'c')
   assert.equal(publicPosts.length,1)
+  assert.deepEqual(await run('select','c'),privateMenu)
   const publicButton=publicPosts[0].components[1].accessory
   assert.equal(publicButton.label,'Добавить контекст')
   assert.match((await run(publicButton.custom_id,'d')).content,/Проверка двигателя.*\[сообщение\].*101/)

@@ -31,7 +31,7 @@ function failure(e) {
 const menuLimited=cooldown(10000)
 const runLimited=cooldown(30000)
 const commands=[
-  {name:'summary',description:'Выбрать источник и период, затем опубликовать пересказ здесь'},
+  {name:'summary',description:'Получить личную сводку или опубликовать её в этом чате'},
   {name:'unread',description:'Личная сводка с последнего запроса в выбранном канале'},
   {name:'limits',description:'Личный отчёт о лимитах Groq и статистике бота для владельца'}
 ]
@@ -165,10 +165,10 @@ async function handle(i) {
     if(page) nav.push(button('page:'+(page-1)+pageMode,'Назад'))
     if(page<last) nav.push(button('page:'+(page+1)+pageMode,'Далее'))
     if(nav.length) components.push(row(...nav))
-    const tip=unread?'Сводка только для вас с момента последнего успешного запроса в этом канале. Если отметки нет, возьму последние 24 часа.':'По умолчанию пересказ появится в <#'+i.channelId+'>. Можно выбрать «Только для меня».'
+    const tip=unread?'Сводка только для вас с момента последнего успешного запроса в этом канале. Если отметки нет, возьму последние 24 часа.':'По умолчанию сводку увидите только вы. Чтобы поделиться ею, нажмите «Опубликовать в чате» перед выбором периода.'
     return i.editReply({content:'Выберите канал ('+(page+1)+'/'+(last+1)+'). Текст и имена участников получит Groq. '+tip,components})
   }
-  if(action==='select') return periodMenu(i,i.values[0],false)
+  if(action==='select') return periodMenu(i,i.values[0],true)
   if(action==='visibility') return periodMenu(i,id,value==='private')
   if(action==='unreadSelect') id=i.values[0]
   const personal=unread || visibility==='private'
